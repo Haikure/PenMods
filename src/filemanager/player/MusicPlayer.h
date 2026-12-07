@@ -6,12 +6,20 @@
 
 #pragma once
 
+#include "LyricTimeline.h"
+#include "PlaybackProgress.h"
 #include "base/YEnum.h"
 
 #include "common/service/Logger.h"
 
 #include <QDir>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QPointer>
 #include <QTimer>
+#include <QVariantList>
+#include <functional>
+#include <optional>
 
 namespace mod::filemanager {
 
@@ -22,24 +30,65 @@ class MusicPlayer : public QObject, public Singleton<MusicPlayer>, private Logge
     Q_OBJECT
 
     Q_PROPERTY(bool pauseOnScan READ getPauseOnScan WRITE setPauseOnScan NOTIFY pauseOnScanChanged);
-    Q_PROPERTY(bool hideFloatingWindow READ getHideFloatingWindow WRITE setHideFloatingWindow NOTIFY
-                   hideFloatingWindowChanged);
+    Q_PROPERTY(
+        bool hideFloatingWindow READ getHideFloatingWindow WRITE setHideFloatingWindow NOTIFY hideFloatingWindowChanged
+    );
     // 下拉面板上次停留的视图: true = 音乐控制, false = 快捷设置
-    Q_PROPERTY(bool quickPanelMusicView READ getQuickPanelMusicView WRITE setQuickPanelMusicView NOTIFY
-                   quickPanelMusicViewChanged);
+    Q_PROPERTY(
+        bool quickPanelMusicView READ getQuickPanelMusicView WRITE setQuickPanelMusicView NOTIFY
+            quickPanelMusicViewChanged
+    );
     Q_PROPERTY(bool shutdownTimerEnabled READ shutdownTimerEnabled NOTIFY shutdownTimerChanged);
     Q_PROPERTY(int shutdownTimerMinutes READ shutdownTimerMinutes NOTIFY shutdownTimerChanged);
-    Q_PROPERTY(bool shutdownAfterPlaylist READ shutdownAfterPlaylist WRITE setShutdownAfterPlaylist NOTIFY
-                   shutdownTimerChanged);
+    Q_PROPERTY(
+        bool shutdownAfterPlaylist READ shutdownAfterPlaylist WRITE setShutdownAfterPlaylist NOTIFY shutdownTimerChanged
+    );
+
+    Q_PROPERTY(bool lyricBusy READ lyricBusy NOTIFY onlineLyricsChanged);
+    Q_PROPERTY(QString lyricStatus READ lyricStatus NOTIFY onlineLyricsChanged);
+    Q_PROPERTY(QString lyricPreview READ lyricPreview NOTIFY onlineLyricsChanged);
+    Q_PROPERTY(QVariantList lyricCandidates READ lyricCandidates NOTIFY onlineLyricsChanged);
+
+    Q_PROPERTY(QVariantList lyricRows READ lyricRows NOTIFY lyricsChanged);
+    Q_PROPERTY(bool hasTimeline READ hasTimeline NOTIFY lyricsChanged);
+    Q_PROPERTY(bool hasLyricTranslation READ hasLyricTranslation NOTIFY lyricsChanged);
 
 public:
-    bool play(size_t idx);
+    QVariantList        lyricRows() const;
+    bool                hasTimeline() const { return !mLyrics.isEmpty(); }
+    bool                hasLyricTranslation() const;
+    void                loadLyrics(const QString& path);
+    void                clearLyrics();
+    Q_INVOKABLE int     lyricIndex(qint64 position) const { return lyricLineAt(mLyrics, position); }
+    Q_INVOKABLE QString lyricText(int index, qint64 position, const QString& played, const QString& pending) const;
+    bool                lyricBusy() const { return mLyricReply; }
+    QString             lyricStatus() const { return mLyricStatus; }
+    QVariantList        lyricCandidates() const { return mLyricCandidates; }
+    Q_INVOKABLE bool    canFetchLyrics() const;
+    Q_INVOKABLE QString lyricSearchKeyword() const;
+    Q_INVOKABLE void    searchOnlineLyrics(const QString& keyword);
+    QString             lyricPreview() const { return mLyricPreview; }
+    Q_INVOKABLE void    commitOnlineLyrics();
+    Q_INVOKABLE void    saveOnlineLyrics(int index);
+    Q_INVOKABLE void    cancelOnlineLyrics();
 
-    void clickNext();
+    /// 播放列表中的第 idx 首。
+    /// @param showPlayerUi 是否把宿主播放页（YGlobal::showAudioPlayer）调到前台：只有用户显式
+    ///        选曲才为 true；曲末自动切曲/单曲循环必须为 false，否则每首放完都会弹回播放页。
+    /// @param selectedPosition 文件列表中的续播选择，单位为毫秒；0 清除记录，空值用于播放列表切歌。
+    void             play(size_t idx, bool showPlayerUi = true, std::optional<qint64> selectedPosition = std::nullopt);
+    bool             isPlayingFile(const QString& path) const;
+    Q_INVOKABLE void saveProgress();
 
-    void clickPrev();
+    /// 宿主按下播放键后调用：宿主会先查 localFile 是否存在，临时软链接丢了就只发
+    /// fileNotExist + onResetPlayer（之后按多少次都没反应），这里补上链接或整首重放。
+    void recoverIfPlayFailed();
 
-    void clickRand();
+    void clickNext(bool showPlayerUi = true);
+
+    void clickPrev(bool showPlayerUi = true);
+
+    void clickRand(bool showPlayerUi = true);
 
     void onSoundEnd();
 
@@ -55,6 +104,8 @@ public:
     Q_INVOKABLE bool   isScanPauseActive() const { return mPausedByScan; }
     Q_INVOKABLE bool   shouldPreserveMusicOnScanResultClose();
     Q_INVOKABLE void   finishScanPause();
+    /// Only the verified native scan-start suspend may use this predicate; never explicit pause/TTS.
+    bool shouldPreventNativeScanSuspend(void* soundCenter) const;
 
     [[nodiscard]] bool getPauseOnScan() const;
     void               setPauseOnScan(bool enabled);
@@ -87,6 +138,8 @@ public:
     void cleanupTempSymlinks();
 
 signals:
+    void lyricsChanged();
+    void onlineLyricsChanged();
     void pauseOnScanChanged();
     void hideFloatingWindowChanged();
     void quickPanelMusicViewChanged();
@@ -96,6 +149,16 @@ signals:
 private:
     friend Singleton<MusicPlayer>;
     explicit MusicPlayer();
+
+    QVector<LyricLine>      mLyrics;
+    QNetworkAccessManager*  mLyricNetwork{nullptr}; // Created only after QCoreApplication exists.
+    QPointer<QNetworkReply> mLyricReply;
+    QString                 mLyricStatus;
+    QVariantList            mLyricCandidates;
+    QString                 mLyricPreview;
+    QString                 mLyricDownload;
+    QString                 mLyricTarget;
+    void                    lyricRequest(const QUrl& url, std::function<void(const QByteArray&)> done);
 
     PlayList mPlayList;
 
@@ -112,14 +175,32 @@ private:
 
     } mCurrentPlaying;
 
-    /// 为指定文件在 /tmp 创建 .mp3 后缀的临时软链接
-    /// @return 返回 .mp3 软链接路径，若原文件已是 .mp3 则返回原路径
-    QString createTempSymlinks(const PlayFile& file, QString& outLrcPath);
+    /// 为非 mp3 文件准备 `.mp3` 后缀的临时软链接（宿主按后缀选解码路径）。
+    /// @return 交给宿主的 localFile，若原文件已是 .mp3 或建链失败则返回原路径
+    QString prepareTempAudioLink(const PlayFile& file);
 
-    bool _play(const PlayFile& file);
+    /// 软链接不见了（被清掉、同名覆盖……）时重新建回去；成功返回 true。
+    bool repairTempAudioLink();
 
-    // 临时软链接路径，用于清理
+    /// 建链（已存在且指向同一目标时直接复用，不做 unlink/relink）。
+    bool _createTempAudioLink(const QString& linkPath, const QString& target);
+
+    /// 启动时清掉上个进程留下的链接：新进程不可能有引用它们的会话。
+    void _purgeStaleAudioLinks();
+
+    void _play(const PlayFile& file, bool showPlayerUi, qint64 resumePosition = 0);
+    void restoreProgress();
+
+    PlaybackProgress::MediaFile mProgressMedia;
+    QString                     mProgressHostFile;
+    QTimer                      mProgressTimer;
+    QTimer                      mResumeTimer;
+    qint64                      mResumePosition{0};
+    int                         mResumeAttempts{0};
+
+    // 当前媒体用到的临时软链接，以及它指向的原文件
     QString mTempAudioLink;
+    QString mTempAudioTarget;
     bool    mPauseOnScan{false};
     bool    mHideFloatingWindow{false};
     bool    mQuickPanelMusicView{false};
@@ -132,7 +213,14 @@ private:
     bool    mScanResultClosed{false};
     int64_t mScanPausePosition{0};
 
+    /// Bounded page-navigation window only; decoder continuity is enforced at the native scan call site.
+    bool   mScanInProgress{false};
+    QTimer mScanGuardTimer;
+
     void onOcrStarted();
+    void onOcrStopped();
+    /// 宿主播放器此刻是否在播（扫描窗口结束时据此决定要不要补一次释放）。
+    bool isHostPlaying() const;
     void restoreScanPausePosition();
 };
 } // namespace mod::filemanager

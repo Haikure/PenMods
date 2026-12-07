@@ -5,8 +5,16 @@ echo 'generating resource.qrc...'
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 
-input_dir="$1"
-output_dir="$2"
+case "${1:-YDP02X}" in
+    YDP02X|YDP03X|YDPG3)
+        input_dir="$script_dir/../resource/models/${1:-YDP02X}"
+        output_dir="$input_dir"
+        ;;
+    *)
+        input_dir="$1"
+        output_dir="${2:?Specify an output directory when passing an input directory}"
+        ;;
+esac
 
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)

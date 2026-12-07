@@ -7,7 +7,9 @@
 #define VERSION_MAJOR       ${VERSION_MAJOR}
 #define VERSION_MINOR       ${VERSION_MINOR}
 #define VERSION_ALTER       ${VERSION_ALTER}
+#define UPDATE_BUILD        ${UPDATE_BUILD}
 
+#define BUILD_CHANNEL       "${BUILD_CHANNEL}"
 #define BUILD_MODE          "${MODE}"
 #define BUILD_COMMIT_SHA    "${GIT_COMMIT}"
 
@@ -20,9 +22,10 @@
     "." VERSION_TO_STRING(VERSION_ALTER) \
 
 #define BUILD_INFO_STRING                    \
-    "[" VERSION_TO_STRING(BUILD_CHANNEL) "]" \
+    "[" BUILD_CHANNEL "]"                    \
     " " VERSION_STRING                       \
     "+" BUILD_COMMIT_SHA                     \
+    ".build" VERSION_TO_STRING(UPDATE_BUILD) \
     "-" BUILD_MODE   
 
 #define QML_PACKAGE_NAME          "com.github.penuniverse"

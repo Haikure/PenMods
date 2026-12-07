@@ -5,26 +5,40 @@
  */
 
 #include "filemanager/player/MusicPlayer.h"
+#include "filemanager/player/LyricClock.h"
+#include "filemanager/player/LyricLineItem.h"
 
 #include "base/YPointer.h"
 
 #include "common/Event.h"
 #include "common/Utils.h"
 
+#include "common/util/System.h"
 #include "mod/Config.h"
+
+#include "media/MediaSession.h"
 
 #include "system/input/ScreenManager.h"
 #include "system/sound/AudioDaemon.h"
 
+#include <QCryptographicHash>
 #include <QFile>
 #include <QQmlContext>
 #include <QRandomGenerator>
+#include <utility>
 
 #define PLAYER_FAKE_COLUMN_ID ("fake_column_hsxjsbw")
 
 namespace mod::filemanager {
 
-namespace {
+#if PL_BUILD_YDP03X
+constexpr size_t kManagerPrivateOffset = 0x28;
+constexpr auto kSetPlayState = "_ZN19YMediaPlayerManager12setPlayStateERKN9YBaseEnum11PlayerStateE";
+#else
+constexpr size_t kManagerPrivateOffset = 0x20;
+constexpr auto kSetPlayState = "_ZN19YMediaPlayerManager12setPlayStateERKN12YEnumWrapper10Play_StateE";
+#endif
+
 bool showNativeAudioPlayer() {
 #if PL_BUILD_YDP03X
     auto  instance  = PEN_CALL(QObject*, "_ZN10YSingletonI20YBaseSignalAggregateE8instanceEv");
@@ -39,31 +53,43 @@ bool showNativeAudioPlayer() {
 #endif
 }
 
-uint32& playbackSequence(void* manager) {
-    // YDP03X onSoundEnd at 0x51c514: d_ptr at +0x28, sequence at d_ptr+0x64.
-    // YDP02X has the same sequence field with d_ptr at +0x20.
-#if PL_BUILD_YDP03X
-    constexpr size_t privateOffset = 0x28;
-#else
-    constexpr size_t privateOffset = 0x20;
-#endif
-    auto* data = *reinterpret_cast<char**>(static_cast<char*>(manager) + privateOffset);
-    return *reinterpret_cast<uint32*>(data + 0x64);
+
+/// 读宿主当前媒体的 localFile（YMediaPlayerManager 的 mCurrentAudio 在 +0x20，YMediaEntity 从 +0x10 开始）。
+/// 宿主自己也是这么取的：onClickedPlay 里 `ldr x0,[x20,#32]` + `add x0,x0,#0x10` 后调 YMediaEntity::localFile。
+static QString hostLocalFile(void* manager) {
+    if (!manager) return {};
+    const auto holder = *(uintptr_t*)((uintptr_t)manager + kManagerPrivateOffset);
+    if (!holder) return {};
+    return PEN_CALL(QString, "_ZNK12YMediaEntity9localFileEv", void*)((void*)(holder + 0x10));
 }
 
-void stopHostPlayer(void* manager) {
-    PEN_CALL(void, "_ZN19YMediaPlayerManager14onClickedPauseEv", void*)(manager);
-    playbackSequence(manager) = 0;
-    const auto state          = PlayState::STOPPED;
-#if PL_BUILD_YDP03X
-    PEN_CALL(void, "_ZN19YMediaPlayerManager12setPlayStateERKN9YBaseEnum11PlayerStateE", void*, const PlayState&)
-    (manager, state);
-#else
-    PEN_CALL(void, "_ZN19YMediaPlayerManager12setPlayStateERKN12YEnumWrapper10Play_StateE", void*, const PlayState&)
-    (manager, state);
-#endif
+// The manager's PLAYING notification is queued: TTS may already own the decoder while the UI still
+// says PLAYING. Never protect that pronunciation using a stale music state.
+static bool hostOwnsDecoder(void* soundCenter) {
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (!manager || !soundCenter) return false;
+    const auto holder = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(manager) + kManagerPrivateOffset);
+    if (!holder) return false;
+    const auto musicSequence = *reinterpret_cast<uint32_t*>(holder + 100);
+    return musicSequence != 0
+        && musicSequence == PEN_CALL(uint32_t, "_ZNK12YSoundCenter13currentPlayIdEv", void*)(soundCenter);
 }
-} // namespace
+
+/**
+ * 临时 `.mp3` 软链接的根目录。
+ *
+ * 宿主（YMediaPlayerManager / YSoundCenter）按后缀决定走哪条解码路径，非 mp3 文件必须先变成
+ * 一个 `.mp3` 路径。链接放在模块目录而不是 `/tmp`：`/tmp` 是 tmpfs，会被重启和其它进程清掉，
+ * 而链接一旦从 `localFile` 上消失，宿主就把这条媒体当成已删除的文件（`fileNotExist()` +
+ * `onResetPlayer()`），之后再按播放键永远没反应 —— 就是“暂停后无法再次播放”。
+ */
+static QString tempAudioLinkRoot() {
+    const auto moduleDir = util::getStateDirectory();
+    if (!moduleDir.isEmpty()) {
+        return moduleDir + "/audiolinks";
+    }
+    return QStringLiteral("/tmp/penmods-audiolinks");
+}
 
 bool MusicPlayer::mIsTakeOver{false};
 
@@ -73,17 +99,31 @@ MusicPlayer::MusicPlayer() : Logger("MusicPlayer") {
     mHideFloatingWindow  = cfg.value("hide_floating_window", false);
     mQuickPanelMusicView = cfg.value("quick_panel_music_view", false);
 
+    mProgressTimer.setInterval(PlaybackProgress::SaveIntervalMs);
+    connect(&mProgressTimer, &QTimer::timeout, this, [this]() {
+        if (!mIsTakeOver) mProgressTimer.stop();
+        else if (isHostPlaying()) saveProgress();
+    });
+    mResumeTimer.setInterval(100);
+    connect(&mResumeTimer, &QTimer::timeout, this, &MusicPlayer::restoreProgress);
     connect(&Event::getInstance(), &Event::ocrStarted, this, &MusicPlayer::onOcrStarted);
+    connect(&Event::getInstance(), &Event::ocrStopped, this, &MusicPlayer::onOcrStopped);
+    // 兜底：连扫/点查/被 mod 拦下的扫描不一定都发 ocrStop，扫描窗口必须有硬上限（见 onOcrStarted）。
+    mScanGuardTimer.setSingleShot(true);
+    connect(&mScanGuardTimer, &QTimer::timeout, this, &MusicPlayer::onOcrStopped);
     mShutdownTimer.setSingleShot(true);
     connect(&mShutdownTimer, &QTimer::timeout, this, [this]() {
         // 倒计时结束：定时关机；"播放结束关机" 模式不使用该定时器（见 setShutdownAfterPlaylist）。
-        mShutdownTimerMinutes = 0;
-        emit shutdownTimerChanged();
-        ScreenManager::getInstance().requestPowerOff(true);
+        cancelShutdownTimer();
+        ScreenManager::getInstance().requestPowerOff();
     });
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
+        qmlRegisterType<LyricClock>("com.github.penuniverse", 1, 0, "LyricClock");
+        qmlRegisterType<LyricLineItem>("com.github.penuniverse", 1, 0, "LyricLineItem");
         context->setContextProperty("musicPlayer", this);
     });
+    // 上个进程留下的链接不会被任何会话引用，直接清掉，避免按歌曲数无限累积。
+    _purgeStaleAudioLinks();
 }
 
 enum class LrcState {
@@ -119,89 +159,37 @@ struct YColumnMediaEntity : public YMediaEntity {
 
 static_assert(sizeof(YColumnMediaEntity) == 0x68);
 
-bool MusicPlayer::play(size_t idx) {
-    if (idx >= mPlayList.size()) return false;
-    auto file = mPlayList.at(idx);
-    file->refresh();
-    if (!file->exists() || !file->isFile() || !file->isReadable()) {
-        showToast("音频文件不存在或无法读取", "#E9900C");
-        return false;
-    }
-    auto  state   = PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*);
-    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
-    if (mIsTakeOver && !mCurrentPlaying.mIsEnd && mCurrentPlaying.mFile
-        && mCurrentPlaying.mFile->absoluteFilePath() == file->absoluteFilePath() && manager && state
-        && state(manager) != PlayState::STOPPED) {
-        if (!showNativeAudioPlayer()) showToast("无法打开系统音乐播放器", "#E9900C");
-        return true;
-    }
-    if (!_play(file)) return false;
-    mCurrentPlaying.setPlaying(idx, file);
-    return true;
+bool MusicPlayer::isPlayingFile(const QString& path) const {
+    return mIsTakeOver && !mCurrentPlaying.mIsEnd && mCurrentPlaying.mFile
+        && mCurrentPlaying.mFile->absoluteFilePath() == path && isHostPlaying();
 }
 
-bool MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file) {
-#if PL_BUILD_YDP03X
-    // Native ctor/dtor and setters are verified against the YDP03X binary.
-    // Construct directly: the first imported track must also work before Qt
-    // registers YColumnMediaEntity, and enum writes must use the native ABI.
-    auto construct    = PEN_CALL(void, "_ZN18YColumnMediaEntityC2EP7QObject", void*, QObject*);
-    auto destroy      = PEN_CALL(void, "_ZN18YColumnMediaEntityD1Ev", void*);
-    auto setId        = PEN_CALL(void, "_ZN18YColumnMediaEntity5setIdERKi", void*, const int&);
-    auto setColumnId  = PEN_CALL(void, "_ZN18YColumnMediaEntity11setColumnIdERK7QString", void*, const QString&);
-    auto setIsDir     = PEN_CALL(void, "_ZN18YColumnMediaEntity8setIsDirERKb", void*, const bool&);
-    auto setTitle     = PEN_CALL(void, "_ZN12YMediaEntity8setTitleERK7QString", void*, const QString&);
-    auto setLocalFile = PEN_CALL(void, "_ZN12YMediaEntity12setLocalFileERK7QString", void*, const QString&);
-    auto setLrcFile   = PEN_CALL(void, "_ZN12YMediaEntity10setLrcFileERK7QString", void*, const QString&);
-    auto setDownloaded =
-        PEN_CALL(void, "_ZN12YMediaEntity16setDownloadStateERKN9YBaseEnum13DownloadStateE", void*, const DownloadState&);
-    auto  wipe      = PEN_CALL(void, "_ZN19YMediaPlayerManager8wipeDataEv", void*);
-    auto  setColumn = PEN_CALL(void, "_ZN7YGlobal23setAudioPlayingColomnIdERK7QString", void*, const QString&);
-    auto  playAudio = PEN_CALL(void, "_ZN13YMediaManager9playAudioERK18YColumnMediaEntityb", void*, const void*, bool);
-    auto  state     = PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*);
-    auto  setHasLrc = PEN_CALL(void, "_ZN19YMediaPlayerManager9setHasLrcEb", void*, bool);
-    auto* manager   = YPointer<YMediaPlayerManager>::getInstance();
-    auto* mediaManager = YPointer<YMediaManager>::getInstance();
-    auto* global       = YPointer<YGlobal>::getInstance();
-    if (!construct || !destroy || !setId || !setColumnId || !setIsDir || !setTitle || !setLocalFile || !setLrcFile
-        || !setDownloaded || !wipe || !setColumn || !playAudio || !state || !setHasLrc || !manager || !mediaManager
-        || !global) {
-        showToast("系统音乐播放器尚未就绪", "#E9900C");
-        return false;
+void MusicPlayer::play(size_t idx, bool showPlayerUi, std::optional<qint64> selectedPosition) {
+    if (idx >= mPlayList.size()) return;
+    auto file = mPlayList.at(idx);
+    if (isPlayingFile(file->absoluteFilePath())) {
+        mCurrentPlaying.setPlaying(idx, file);
+        // 同一首还在播：这次调用只是"把播放页调出来"，不重新起播。
+        if (showPlayerUi) {
+            showNativeAudioPlayer();
+        }
+        return;
     }
-    QString lrc;
-    cleanupTempSymlinks();
-    const QString       audio = createTempSymlinks(file, lrc);
-    alignas(void*) char entity[0x68];
-    construct(entity, nullptr);
-    static int mediaId    = 0;
-    const int  id         = --mediaId;
-    const bool isDir      = false;
-    const auto downloaded = DownloadState::SUCCEED;
-    setId(entity, id);                                   // Also sets mediaId in the native implementation.
-    setColumnId(entity, QString(PLAYER_FAKE_COLUMN_ID)); // Also sets ownerId.
-    setIsDir(entity, isDir);
-    setTitle(entity, file->fileName());
-    setLocalFile(entity, audio);
-    setLrcFile(entity, lrc);
-    setDownloaded(entity, downloaded);
-    releaseAudio();
-    mIsTakeOver = true;
-    AudioDaemon::getInstance().acquire(AudioSource::MUSIC);
-    wipe(manager);
-    setColumn(global, QStringLiteral("myimport"));
-    playAudio(mediaManager, entity, true); // Native doPlayAudio starts playback once.
-    destroy(entity);                       // The native manager owns its own copies.
-    setHasLrc(manager, !lrc.isEmpty());
-    if (state(manager) != PlayState::PLAYING) {
-        mIsTakeOver            = false;
-        mCurrentPlaying.mIsEnd = true;
-        releaseAudio();
-        showToast("无法播放该音频，请检查文件格式", "#E9900C");
-        return false;
+    debug("play idx={} showPlayerUi={}", idx, showPlayerUi);
+    saveProgress();
+    if (selectedPosition == 0) {
+        auto& progress = PlaybackProgress::getInstance();
+        progress.forget(PlaybackProgress::MediaFile::identify(file->absoluteFilePath()));
     }
-    if (!showNativeAudioPlayer()) showToast("无法打开系统音乐播放器", "#E9900C");
-#else
+    mCurrentPlaying.setPlaying(idx, file);
+    _play(file, showPlayerUi, selectedPosition.value_or(0));
+}
+
+void MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file, bool showPlayerUi, qint64 resumePosition) {
+    mResumeTimer.stop();
+    mResumePosition = resumePosition;
+    mProgressMedia  = PlaybackProgress::MediaFile::identify(file->absoluteFilePath());
+    cancelOnlineLyrics();
     mIsTakeOver                = true;
     mPausedByScan              = false;
     mPlaybackResumedDuringScan = false;
@@ -221,6 +209,21 @@ bool MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file) {
     bool       hasLrc  = false;
     static int mediaId = 0;
     mediaId--;
+    const auto audio = prepareTempAudioLink(file);
+    mProgressHostFile = audio;
+#if PL_BUILD_YDP03X
+    // The third-generation entity is a QObject; populate it through its native ABI.
+    PEN_CALL(void, "_ZN18YColumnMediaEntity5setIdERKi", void*, const int&)(entity, mediaId);
+    PEN_CALL(void, "_ZN18YColumnMediaEntity11setColumnIdERK7QString", void*, const QString&)
+    (entity, QString(PLAYER_FAKE_COLUMN_ID));
+    const bool isDir = false;
+    PEN_CALL(void, "_ZN18YColumnMediaEntity8setIsDirERKb", void*, const bool&)(entity, isDir);
+    const auto downloaded = DownloadState::SUCCEED;
+    PEN_CALL(void, "_ZN12YMediaEntity16setDownloadStateERKN9YBaseEnum13DownloadStateE", void*, const DownloadState&)
+    (entity, downloaded);
+    PEN_CALL(void, "_ZN12YMediaEntity8setTitleERK7QString", void*, const QString&)(entity, file->fileName());
+    PEN_CALL(void, "_ZN12YMediaEntity12setLocalFileERK7QString", void*, const QString&)(entity, audio);
+#else
     entity->mId            = mediaId;
     entity->mMediaId       = QString::number(mediaId);
     entity->mOwnerId       = PLAYER_FAKE_COLUMN_ID;
@@ -228,69 +231,169 @@ bool MusicPlayer::_play(const std::shared_ptr<QFileInfo>& file) {
     entity->mIsDir         = false;
     entity->mDownloadState = DownloadState::SUCCEED;
     entity->mTitle         = file->fileName();
-    // 清理上次的临时软链接
-    cleanupTempSymlinks();
-    QString lrcPath;
-    entity->mLocalFile = createTempSymlinks(file, lrcPath);
-    if (!lrcPath.isEmpty()) {
-        entity->mLrcFile = lrcPath;
+    entity->mLocalFile     = audio;
+#endif
+    // 配对歌词支持 LRC/Enhanced LRC、YRC、明文 QRC 和 TTML。
+    auto       matchName = file->completeBaseName();
+    double     bestScore = 0.0;
+    QString    bestMatch;
+    const auto entries = file->absoluteDir().entryInfoList();
+    for (const auto& i : entries) {
+        if (!i.isFile() || !isLyricSuffix(i.suffix())) continue;
+        const double score = i.completeBaseName() == matchName ? 1.0 : fuzzyLrcMatch(matchName, i.completeBaseName());
+        const auto   priority = [](const QString& path) {
+            return QStringList{"lrc", "qrc", "yrc", "ttml"}.indexOf(QFileInfo(path).suffix().toLower());
+        };
+        if (score >= 0.35
+            && (score > bestScore || (score == bestScore && priority(i.filePath()) > priority(bestMatch)))) {
+            QFile candidate(i.absoluteFilePath());
+            if (!candidate.open(QIODevice::ReadOnly) || candidate.size() > 2 * 1024 * 1024
+                || parseLyrics(QString::fromUtf8(candidate.readAll())).isEmpty())
+                continue;
+            bestScore = score;
+            bestMatch = i.absoluteFilePath();
+        }
+    }
+    if (bestScore >= 0.35 && !bestMatch.isEmpty()) {
+#if PL_BUILD_YDP03X
+        PEN_CALL(void, "_ZN12YMediaEntity10setLrcFileERK7QString", void*, const QString&)(entity, bestMatch);
+#else
+        entity->mLrcFile = bestMatch;
+#endif
         hasLrc           = true;
     }
     PEN_CALL(void*, "_ZN13YMediaManager9playAudioERK18YColumnMediaEntityb", void*, YColumnMediaEntity*, bool)
     (YPointer<YMediaManager>::getInstance(), entity, true);
-    showNativeAudioPlayer();
-    delete entity;
-    entity = nullptr; // entity is copied.
-    if (PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*)(YPointer<YMediaPlayerManager>::getInstance()
-        )
-        != PlayState::PLAYING) {
+    loadLyrics(bestScore >= 0.35 ? bestMatch : QString());
+    // 只有用户主动选曲才把播放页调到前台 —— 宿主也是这个约定（音频页列表选曲后由 QML
+    // YYoudaoAudioPageColumnView.qml 自己调 YGlobal::showAudioPlayer）；曲末自动切曲弹页会打断用户当前页面。
+    if (showPlayerUi) {
+        showNativeAudioPlayer();
+    }
+    PEN_CALL(void, "_ZN18YColumnMediaEntityD1Ev", void*)(entity);
+    delete[] memory; // playAudio owns its own copy.
+    if (!isHostPlaying()) {
         PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)
         (YPointer<YMediaPlayerManager>::getInstance());
         PEN_CALL(void, "_ZN19YMediaPlayerManager9setHasLrcEb", void*, bool)
         (YPointer<YMediaPlayerManager>::getInstance(), hasLrc);
     }
-#endif
+    mProgressTimer.start();
+    if (mResumePosition > 0) {
+        mResumeAttempts = 100;
+        mResumeTimer.start();
+    }
+}
+
+void MusicPlayer::saveProgress() {
+    auto& progress = PlaybackProgress::getInstance();
+    if (!progress.enabled() || !mIsTakeOver || mCurrentPlaying.mIsEnd || mResumeTimer.isActive()) return;
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (mProgressHostFile.isEmpty() || hostLocalFile(manager) != mProgressHostFile) return;
+    const auto position = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager10currentPosEv", void*)(manager);
+    const auto duration = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager8durationEv", void*)(manager);
+    // Playlist switches and native resynchronization can temporarily reset currentPos to zero.
+    if (position > 0) progress.save(mProgressMedia, position, duration);
+}
+
+void MusicPlayer::restoreProgress() {
+    auto& progress = PlaybackProgress::getInstance();
+    if (!mIsTakeOver || mCurrentPlaying.mIsEnd || !progress.enabled() || --mResumeAttempts == 0) {
+        mResumeTimer.stop();
+        mResumePosition = 0;
+        return;
+    }
+    auto* manager = YPointer<YMediaPlayerManager>::getInstance();
+    if (hostLocalFile(manager) != mProgressHostFile || !isHostPlaying()
+        || !hostOwnsDecoder(YPointer<YSoundCenter>::getInstance())) {
+        return;
+    }
+    const auto duration = PEN_CALL(qint64, "_ZNK19YMediaPlayerManager8durationEv", void*)(manager);
+    if (duration <= 0) return;
+    const auto position = std::exchange(mResumePosition, 0);
+    if (position < duration && mProgressMedia == PlaybackProgress::MediaFile::identify(mProgressMedia.path)) {
+        // The host's fast-forward/backward slots suspend playback and update the cursor.
+        // Playing again applies the new cursor to the decoder, as after dragging the progress bar.
+        seekToPosition(position);
+        if (!isHostPlaying()) PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+    } else {
+        progress.forget(mProgressMedia);
+    }
+    mResumeTimer.stop();
+}
+
+QString MusicPlayer::prepareTempAudioLink(const PlayFile& file) {
+    mTempAudioLink.clear();
+    mTempAudioTarget.clear();
+    const QString original = file->absoluteFilePath();
+    // 已经是 .mp3：宿主本来就能识别，不用建链
+    if (file->suffix().toLower() == "mp3") {
+        return original;
+    }
+    // 链接名必须保留 `<原名>.mp3`：宿主会用 QFileInfo(localFile).fileName() 去掉后缀来推导歌词
+    // 文件名。同名不同曲靠一级哈希目录区分，不会互相覆盖（旧实现在 /tmp 下只用 completeBaseName()，
+    // 两首同名歌曲会抢同一个链接）。
+    const QString hash =
+        QString::fromLatin1(QCryptographicHash::hash(original.toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
+    const QString linkPath = QString("%1/%2/%3.mp3").arg(tempAudioLinkRoot(), hash, file->completeBaseName());
+    if (!_createTempAudioLink(linkPath, original)) {
+        // 建链失败：退回原路径（宿主可能仍能播，至少不是死路）
+        return original;
+    }
+    mTempAudioLink   = linkPath;
+    mTempAudioTarget = original;
+    return linkPath;
+}
+
+bool MusicPlayer::_createTempAudioLink(const QString& linkPath, const QString& target) {
+    const QFileInfo linkInfo(linkPath);
+    // 已经指向同一目标就直接复用：unlink/relink 之间有一小段时间路径不存在，宿主此时查
+    // fileExists 会把当前媒体当成已删除。
+    if (linkInfo.isSymLink() && linkInfo.symLinkTarget() == target) {
+        return true;
+    }
+    QDir().mkpath(linkInfo.absolutePath());
+    QFile::remove(linkPath);
+    if (!QFile::link(target, linkPath)) {
+        error("创建音频临时软链接失败: {} -> {}", linkPath.toStdString(), target.toStdString());
+        return false;
+    }
+    debug("Created temp audio symlink: {} -> {}", linkPath.toStdString(), target.toStdString());
     return true;
 }
 
-QString MusicPlayer::createTempSymlinks(const PlayFile& file, QString& outLrcPath) {
-    outLrcPath.clear();
-    const QString matchName = file->completeBaseName();
-    double        bestScore = 0.0;
-    for (const auto& entry : file->absoluteDir().entryInfoList(QDir::Files | QDir::Readable)) {
-        if (entry.suffix().toLower() != "lrc") continue;
-        if (entry.completeBaseName() == matchName) {
-            outLrcPath = entry.absoluteFilePath();
-            break;
+bool MusicPlayer::repairTempAudioLink() {
+    if (mTempAudioLink.isEmpty() || mTempAudioTarget.isEmpty()) {
+        return false;
+    }
+    const QFileInfo linkInfo(mTempAudioLink);
+    if (linkInfo.isSymLink() && linkInfo.exists()) {
+        return true;
+    }
+    if (!QFileInfo::exists(mTempAudioTarget)) {
+        // 原文件本身没了，补链接也救不回来
+        warn("音频文件已不存在，无法修复临时软链接: {}", mTempAudioTarget.toStdString());
+        return false;
+    }
+    if (!_createTempAudioLink(mTempAudioLink, mTempAudioTarget)) {
+        return false;
+    }
+    info("已重建音频临时软链接: {} -> {}", mTempAudioLink.toStdString(), mTempAudioTarget.toStdString());
+    return true;
+}
+
+void MusicPlayer::_purgeStaleAudioLinks() {
+    QDir root(tempAudioLinkRoot());
+    if (!root.exists()) {
+        return;
+    }
+    for (const auto& sub : root.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        QDir dir(root.absoluteFilePath(sub));
+        for (const auto& name : dir.entryList(QDir::Files | QDir::System | QDir::Hidden | QDir::NoDotAndDotDot)) {
+            dir.remove(name);
         }
-        const double score = fuzzyLrcMatch(matchName, entry.completeBaseName());
-        if (score >= 0.35 && score > bestScore) {
-            bestScore  = score;
-            outLrcPath = entry.absoluteFilePath();
-        }
+        dir.removeRecursively();
     }
-    const QString suffix = file->suffix().toLower();
-    // 如果已经是 .mp3，无需创建软链接，直接返回原路径
-    if (suffix == "mp3") {
-        return file->absoluteFilePath();
-    }
-    // 生成唯一的临时文件名（基于原文件绝对路径的哈希）
-    const QString tmpAudioPath =
-        QStringLiteral("/tmp/PenMods-audio-%1.mp3").arg(qHash(file->absoluteFilePath()), 0, 16);
-    // 创建音频文件的 .mp3 软链接
-    QFile::remove(tmpAudioPath);
-    if (QFile::link(file->absoluteFilePath(), tmpAudioPath)) {
-        mTempAudioLink = tmpAudioPath;
-        debug(
-            "Created temp audio symlink: {} -> {}",
-            tmpAudioPath.toStdString(),
-            file->absoluteFilePath().toStdString()
-        );
-    } else {
-        error("Failed to create temp audio symlink: {}", tmpAudioPath.toStdString());
-        return file->absoluteFilePath();
-    }
-    return mTempAudioLink;
 }
 
 void MusicPlayer::cleanupTempSymlinks() {
@@ -298,10 +401,37 @@ void MusicPlayer::cleanupTempSymlinks() {
         QFile::remove(mTempAudioLink);
         debug("Cleaned up temp audio symlink: {}", mTempAudioLink.toStdString());
         mTempAudioLink.clear();
+        mTempAudioTarget.clear();
     }
 }
 
-void MusicPlayer::clickNext() {
+void MusicPlayer::recoverIfPlayFailed() {
+    if (!mIsTakeOver) {
+        return;
+    }
+    auto*      manager = YPointer<YMediaPlayerManager>::getInstance();
+    const auto state   = PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*)(manager);
+    if (state == PlayState::PLAYING) {
+        return;
+    }
+    // 宿主 onClickedPlay 的第一件事是 FileUtils::fileExists(localFile)：临时软链接不见了就走
+    // fileNotExist() + onResetPlayer()，连原文件都不会再试，界面上按多少次都没反应。
+    if (repairTempAudioLink()) {
+        PEN_CALL(void, "_ZN19YMediaPlayerManager13onClickedPlayEv", void*)(manager);
+        if (PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*)(manager) == PlayState::PLAYING) {
+            info("临时软链接丢失已修复，播放恢复: {}", mTempAudioTarget.toStdString());
+            return;
+        }
+    }
+    // 仍未起来：宿主可能已经把当前媒体清空（onResetPlayer），确认之后整首重新起播一次。
+    if (hostLocalFile(manager).isEmpty() && mCurrentPlaying.mFile && !mCurrentPlaying.mIsEnd) {
+        warn("宿主播放未能恢复，重新起播: {}", mCurrentPlaying.mFile->fileName().toStdString());
+        _play(mCurrentPlaying.mFile, false, mResumePosition);
+    }
+}
+
+void MusicPlayer::clickNext(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, int64 const&)
     (YPointer<YMediaPlayerManager>::getInstance(), pos);
@@ -309,10 +439,11 @@ void MusicPlayer::clickNext() {
     if (mPlayList.empty()) return;
     auto newIdx = mCurrentPlaying.mIndex + 1;
     if (newIdx > mPlayList.size() - 1) newIdx = 0;
-    play(newIdx);
+    play(newIdx, showPlayerUi);
 }
 
-void MusicPlayer::clickPrev() {
+void MusicPlayer::clickPrev(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, void*)
     (YPointer<YMediaPlayerManager>::getInstance(), &pos);
@@ -321,10 +452,11 @@ void MusicPlayer::clickPrev() {
     auto newIdx = mCurrentPlaying.mIndex - 1;
     if (newIdx > mPlayList.size() - 1) // overflow
         newIdx = mPlayList.size() - 1;
-    play(newIdx); // back <- front
+    play(newIdx, showPlayerUi); // back <- front
 }
 
-void MusicPlayer::clickRand() {
+void MusicPlayer::clickRand(bool showPlayerUi) {
+    saveProgress();
     int64 pos = 0;
     PEN_CALL(void*, "_ZN19YMediaPlayerManager13setCurrentPosERKx", void*, void*)
     (YPointer<YMediaPlayerManager>::getInstance(), &pos);
@@ -338,31 +470,38 @@ void MusicPlayer::clickRand() {
             break;
         }
     }
-    play(*newIdx);
+    play(*newIdx, showPlayerUi);
 }
 
 void MusicPlayer::onSoundEnd() {
     mCurrentPlaying.mIsEnd = true;
+    mProgressTimer.stop();
+    mResumeTimer.stop();
+    PlaybackProgress::getInstance().forget(mProgressMedia);
     if (mShutdownPending && getCurrentAudioSequence() == AudioSequence::ORDER
         && mCurrentPlaying.mIndex + 1 >= mPlayList.size()) {
-        mShutdownPending = false;
-        ScreenManager::getInstance().requestPowerOff(true);
-        emit shutdownTimerChanged();
+        cancelShutdownTimer();
+        clearLyrics();
+        ScreenManager::getInstance().requestPowerOff();
         return;
     }
     switch (getCurrentAudioSequence()) {
+    // 曲末自动推进不是用户操作：一律不弹播放页。
     case AudioSequence::ORDER:
-        clickNext();
+        clickNext(false);
         break;
     case AudioSequence::RANDOM:
-        clickRand();
+        clickRand(false);
         break;
     case AudioSequence::SINGLE:
-        play(mCurrentPlaying.mIndex);
+        play(mCurrentPlaying.mIndex, false);
         break;
     case AudioSequence::SINGLE_SHOT:
-        stopHostPlayer(YPointer<YMediaPlayerManager>::getInstance());
-        releaseAudio();
+        auto state                                                                     = PlayState::STOPPED;
+        *(uint32*)(*reinterpret_cast<uintptr_t*>(reinterpret_cast<char*>(YPointer<YMediaPlayerManager>::getInstance()) + kManagerPrivateOffset) + 100) = 0;
+        PEN_CALL(void*, kSetPlayState, void*, void*)
+        (YPointer<YMediaPlayerManager>::getInstance(), &state);
+        clearLyrics();
         break;
     }
 }
@@ -432,7 +571,6 @@ void MusicPlayer::setShutdownTimerMinutes(int minutes) {
         cancelShutdownTimer();
         return;
     }
-    if (minutes > 1440) return;
     mShutdownAfterPlaylist = false;
     mShutdownPending       = false;
     mShutdownTimerMinutes  = minutes;
@@ -442,18 +580,29 @@ void MusicPlayer::setShutdownTimerMinutes(int minutes) {
 
 void MusicPlayer::cancelShutdownTimer() {
     mShutdownTimer.stop();
-    mShutdownAfterPlaylist = false;
     mShutdownPending       = false;
+    mShutdownAfterPlaylist = false;
     mShutdownTimerMinutes  = 0;
     emit shutdownTimerChanged();
 }
 
 void MusicPlayer::onOcrStarted() {
-    if (!mPauseOnScan || !mIsTakeOver) {
+    if (!mIsTakeOver) {
         return;
     }
+    // Bound page-navigation protection even when an intercepted scan never emits ocrStop.
+    mScanInProgress = true;
+    mScanGuardTimer.start(15 * 1000);
+
     auto*      manager = YPointer<YMediaPlayerManager>::getInstance();
     const auto state   = PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*)(manager);
+
+    if (!mPauseOnScan) {
+        // Do not pause, seek, restart or acquire a second MUSIC reference. The native scan-start
+        // suspend hook prevents the interruption itself, rather than trying to undo it later.
+        return;
+    }
+
     if (state != PlayState::PLAYING) {
         return;
     }
@@ -466,6 +615,35 @@ void MusicPlayer::onOcrStarted() {
 
     // ocrStart 的同步 QML 处理会切换页面并停止提示音，待这些处理结束后恢复被覆盖的播放位置。
     QTimer::singleShot(0, this, &MusicPlayer::restoreScanPausePosition);
+}
+
+void MusicPlayer::onOcrStopped() {
+    if (!mScanInProgress) {
+        return;
+    }
+    mScanGuardTimer.stop();
+    mScanInProgress = false;
+    if (mPauseOnScan) {
+        // 开关打开时暂停/恢复由 YDictPage 的 finishScanPause() 负责，这里不插手；暂停期间保持
+        // MUSIC 引用是既有设计（用户可能在结果页恢复播放）。
+        return;
+    }
+    // Hidden navigation retained the existing MUSIC reference. Release it only if music really
+    // stopped; an explicit pause must remain paused, never become an automatic scan resume.
+    if (!isHostPlaying()) {
+        releaseAudio();
+    }
+}
+
+bool MusicPlayer::isHostPlaying() const {
+    const auto state = PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", void*)(
+        YPointer<YMediaPlayerManager>::getInstance()
+    );
+    return state == PlayState::PLAYING;
+}
+
+bool MusicPlayer::shouldPreventNativeScanSuspend(void* soundCenter) const {
+    return mIsTakeOver && !mPauseOnScan && isHostPlaying() && hostOwnsDecoder(soundCenter);
 }
 
 void MusicPlayer::restoreScanPausePosition() {
@@ -506,7 +684,19 @@ void MusicPlayer::onPlaybackResumedAfterScan() {
     });
 }
 
-bool MusicPlayer::shouldPreserveMusicOnScanResultClose() { return mPausedByScan && mPlaybackResumedDuringScan; }
+bool MusicPlayer::shouldPreserveMusicOnScanResultClose() {
+    if (mPausedByScan && mPlaybackResumedDuringScan) {
+        // A manually resumed music session is protected only while it still owns the decoder.
+        return isHostPlaying() && hostOwnsDecoder(YPointer<YSoundCenter>::getInstance());
+    }
+    if (mPauseOnScan || !mIsTakeOver) {
+        // 开关打开（暂停由 mod 接管）或播放不是 mod 起的：沿用厂商原来的判断。
+        return false;
+    }
+    // 开关关闭时 mPausedByScan 恒为 false，只看它会把用户正在听的后台音乐 forceStop 掉，
+    // 所以现场看宿主状态。判据必须是"现在还在播"，不能是"扫描窗口开着"（返回可能晚于扫描结束）。
+    return isHostPlaying() && hostOwnsDecoder(YPointer<YSoundCenter>::getInstance());
+}
 
 void MusicPlayer::finishScanPause() {
     if (!mPausedByScan) {
@@ -540,10 +730,22 @@ void MusicPlayer::seekToPosition(qint64 position) {
         const auto delta = currentPosition - targetPosition;
         PEN_CALL(int64_t, "_ZN19YMediaPlayerManager14onFastBackwardEx", void*, int64_t)(manager, delta);
     }
+    if (targetPosition == 0 && mIsTakeOver && !mCurrentPlaying.mIsEnd && !mProgressHostFile.isEmpty()
+        && hostLocalFile(manager) == mProgressHostFile) {
+        PlaybackProgress::getInstance().forget(mProgressMedia);
+    }
 }
 
 void MusicPlayer::stop() {
+    saveProgress();
+    mProgressTimer.stop();
+    mResumeTimer.stop();
+    cancelOnlineLyrics();
     emit stopRequested();
+
+    // Explicit stop ends the navigation window; nothing will automatically resume it.
+    mScanInProgress = false;
+    mScanGuardTimer.stop();
 
     auto* manager = YPointer<YMediaPlayerManager>::getInstance();
     if (!manager) {
@@ -551,9 +753,16 @@ void MusicPlayer::stop() {
         return;
     }
 
-    mCurrentPlaying.mIsEnd = true;
-    stopHostPlayer(manager);
+    mCurrentPlaying.mIsEnd                    = true;
+    auto state                                = PlayState::STOPPED;
+    *(uint32*)(*reinterpret_cast<uintptr_t*>(reinterpret_cast<char*>(manager) + kManagerPrivateOffset) + 100) = 0;
+    // 清除状态/曲目并不会停止解码器，必须先通知 YSoundCenter 停掉实际音频。
+    PEN_CALL(void, "_ZN12YSoundCenter9forceStopEv", void*)(YPointer<YSoundCenter>::getInstance());
+    PEN_CALL(void*, kSetPlayState, void*, void*)
+    (manager, &state);
     PEN_CALL(void*, "_ZN19YMediaPlayerManager8wipeDataEv", void*)(manager);
+    // wipeData 在 seek/重同步时也会被调用，不再自动清时间轴；用户停止时在这里明确清。
+    clearLyrics();
     mIsTakeOver = false;
     releaseAudio();
 }
@@ -570,8 +779,9 @@ void MusicPlayer::releaseAudio() {
 }
 
 void MusicPlayer::releaseAudioAfterHide() {
-    if (mPausedByScan) {
-        info("扫描暂停期间隐藏播放器，保留 MUSIC 引用");
+    if (mPausedByScan || mScanInProgress) {
+        // 扫描暂停或扫描窗口内隐藏播放器：先保留 MUSIC 引用，等扫描结束再按正常流程释放。
+        info("扫描期间隐藏播放器，保留 MUSIC 引用");
         return;
     }
     releaseAudio();
@@ -583,9 +793,34 @@ void MusicPlayer::releaseAudioAfterHide() {
 
 using MusicPlayer = mod::filemanager::MusicPlayer;
 
+namespace {
+
+// 音乐主动起播时也必须撤销视频/插件会话，否则声音与媒体控制归属会分离。
+void releaseSessionForHostPlayback() {
+    auto& session = mod::MediaSession::getInstance();
+    if (!session.active()) return;
+    const auto owner = session.ownerPluginId();
+    emit       session.stopRequested();
+    session.end(owner);
+}
+
+} // namespace
+
+PEN_HOOK(void*, _ZN13YMediaManager9playAudioERK18YColumnMediaEntityb, void* self, const void* entity, bool play) {
+    if (play) releaseSessionForHostPlayback();
+    return origin(self, entity, play);
+}
+
 PEN_HOOK(void*, _ZN13YMediaManager10clickMediaEi, void* a1, void* a2) {
+    MusicPlayer::getInstance().saveProgress();
+    MusicPlayer::getInstance().cancelOnlineLyrics();
     MusicPlayer::mIsTakeOver = false;
     return origin(a1, a2);
+}
+
+PEN_HOOK(void, _ZN19YMediaPlayerManager14onClickedPauseEv, void* self) {
+    MusicPlayer::getInstance().saveProgress();
+    origin(self);
 }
 
 PEN_HOOK(void, _ZN19YMediaPlayerManager13setCurrentPosERKx, void* self, int64_t const& position) {
@@ -598,19 +833,11 @@ PEN_HOOK(void, _ZN19YMediaPlayerManager13setCurrentPosERKx, void* self, int64_t 
 }
 
 PEN_HOOK(void, _ZN19YMediaPlayerManager13onClickedPlayEv, void* self) {
-    if (MusicPlayer::mIsTakeOver && mod::AudioDaemon::getInstance().sourceRefCount(mod::AudioSource::MUSIC) == 0)
-        mod::AudioDaemon::getInstance().acquire(mod::AudioSource::MUSIC);
+    releaseSessionForHostPlayback();
     origin(self);
     if (MusicPlayer::mIsTakeOver) {
         MusicPlayer::getInstance().onPlaybackResumedAfterScan();
-    }
-}
-
-PEN_HOOK(void, _ZN19YMediaPlayerManager14onClickedPauseEv, void* self) {
-    origin(self);
-    if (MusicPlayer::mIsTakeOver) {
-        auto& audio = mod::AudioDaemon::getInstance();
-        while (audio.sourceRefCount(mod::AudioSource::MUSIC) > 0) audio.release(mod::AudioSource::MUSIC);
+        MusicPlayer::getInstance().recoverIfPlayFailed();
     }
 }
 
@@ -630,7 +857,7 @@ PEN_HOOK(uint64, _ZN19YMediaPlayerManager13onClickedNextEb, void* self, bool a2)
 
 PEN_HOOK(void*, _ZN19YMediaPlayerManager10onSoundEndEj, void* self, uint32 a2) {
     if (!MusicPlayer::mIsTakeOver) return origin(self, a2);
-    if (mod::filemanager::playbackSequence(self) == a2 // Is current sequence equal?
+    if (*(uint32*)(*((uint64*)self + 4) + 100) == a2 // Is current sequence equal?
         && PEN_CALL(PlayState,
                     "_ZNK19YMediaPlayerManager9playStateEv",
                     void*)(self)
@@ -639,5 +866,6 @@ PEN_HOOK(void*, _ZN19YMediaPlayerManager10onSoundEndEj, void* self, uint32 a2) {
     return self;
 }
 
-// 系统清理播放数据时，同步清理临时软链接
-PEN_HOOK(void*, _ZN19YMediaPlayerManager8wipeDataEv, void* self) { return origin(self); }
+// wipeData 不再挂钩子：宿主在 seek、重同步和真正清空媒体时都会调用它，凭它判断“歌放完了”
+// 会让一次进度跳转清掉本地时间轴（逐字歌词立刻回退成逐句、正文/译文间距同时异常）。
+// 时间轴改由明确的生命周期管理：stop()/单曲播完调用 clearLyrics()，切歌由 _play() 的 loadLyrics() 覆盖。

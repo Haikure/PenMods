@@ -44,7 +44,6 @@ namespace {
 struct MediaApiState {
     uint64_t             nextHandle{0};    // 只增不减
     uint64_t             currentHandle{0}; // 0 表示当前没有发出去的 C 侧 handle
-    uint64_t             visibleHandle{0}; // UI-thread owner; pending calls cannot mutate another session
     QString              handlePluginId;
     QMutex               mutex;
     PluginMediaCallbacks callbacks{};
@@ -74,28 +73,16 @@ bool handleAlive(void* handle) {
     return handleAliveLocked(handle);
 }
 
-template <typename F>
-void postForHandle(void* handle, F&& fn) {
-    postToUi([handle, fn = std::forward<F>(fn)]() mutable {
-        if (handleAlive(handle) && state().visibleHandle == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle)))
-            fn();
-    });
-}
-
 /// 会话结束后作废 C 侧 handle。
 void clearHandle() {
     QMutexLocker locker(&state().mutex);
-    if (state().currentHandle == state().visibleHandle) {
-        state().currentHandle = 0;
-        state().handlePluginId.clear();
-    }
-    state().visibleHandle = 0;
+    state().currentHandle = 0;
+    state().handlePluginId.clear();
 }
 
 /// 会话易主时调用：C 侧 handle 不属于新属主就作废，否则旧属主的上报仍会被当成当前会话接收。
 void discardHandleUnlessOwnedBy(const QString& pluginId) {
     QMutexLocker locker(&state().mutex);
-    state().visibleHandle = 0;
     if (state().currentHandle == 0 || state().handlePluginId == pluginId) {
         return;
     }
@@ -113,41 +100,25 @@ void* apiBeginSession(const char* pluginId) {
     if (state().currentHandle != 0 && state().handlePluginId == id) {
         return toHandle(state().currentHandle);
     }
-    if (state().nextHandle == std::numeric_limits<uint64_t>::max()) return nullptr;
     state().currentHandle  = ++state().nextHandle;
     state().handlePluginId = id;
     const uint64_t token   = state().currentHandle;
     locker.unlock();
 
-    postToUi([id, token] {
-        if (!handleAlive(toHandle(token))) return;
-        MediaSession::getInstance().begin(id);
-        state().visibleHandle = token;
-    });
+    postToUi([id] { MediaSession::getInstance().begin(id); });
     return toHandle(token);
 }
 
 void apiEndSession(void* handle) {
-    QString    id;
-    const auto token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
     {
         QMutexLocker locker(&state().mutex);
         if (!handleAliveLocked(handle)) {
             return;
         }
-        id                    = state().handlePluginId;
         state().currentHandle = 0;
         state().handlePluginId.clear();
     }
-    postToUi([id, token] {
-        bool cancelPending;
-        {
-            QMutexLocker lock(&state().mutex);
-            cancelPending = state().currentHandle == 0 && state().nextHandle == token;
-        }
-        if (state().visibleHandle == token) MediaSession::getInstance().end(id);
-        else if (cancelPending && state().visibleHandle != 0) MediaSession::getInstance().end();
-    });
+    postToUi([] { MediaSession::getInstance().end(); });
 }
 
 void apiSetTrack(void* handle, const char* title, const char* artist, const char* album, const char* cover) {
@@ -158,7 +129,7 @@ void apiSetTrack(void* handle, const char* title, const char* artist, const char
     const QString ar = artist ? QString::fromUtf8(artist) : QString();
     const QString al = album ? QString::fromUtf8(album) : QString();
     const QString cv = cover ? QString::fromUtf8(cover) : QString();
-    postForHandle(handle, [t, ar, al, cv] {
+    postToUi([t, ar, al, cv] {
         auto& session = MediaSession::getInstance();
         session.setTitle(t);
         session.setArtist(ar);
@@ -171,9 +142,7 @@ void apiSetPlayState(void* handle, int state) {
     if (!handleAlive(handle) || state < MediaSession::Stopped || state > MediaSession::Paused) {
         return;
     }
-    postForHandle(handle, [state] {
-        MediaSession::getInstance().setPlayState(static_cast<MediaSession::PlayState>(state));
-    });
+    postToUi([state] { MediaSession::getInstance().setPlayState(static_cast<MediaSession::PlayState>(state)); });
 }
 
 void apiSetPosition(void* handle, int64_t positionMs) {
@@ -181,7 +150,7 @@ void apiSetPosition(void* handle, int64_t positionMs) {
         return;
     }
     const int clamped = static_cast<int>(std::clamp<int64_t>(positionMs, 0, std::numeric_limits<int>::max()));
-    postForHandle(handle, [clamped] { MediaSession::getInstance().setPosition(clamped); });
+    postToUi([clamped] { MediaSession::getInstance().setPosition(clamped); });
 }
 
 void apiSetDuration(void* handle, int64_t durationMs) {
@@ -189,7 +158,7 @@ void apiSetDuration(void* handle, int64_t durationMs) {
         return;
     }
     const int clamped = static_cast<int>(std::clamp<int64_t>(durationMs, 0, std::numeric_limits<int>::max()));
-    postForHandle(handle, [clamped] { MediaSession::getInstance().setDuration(clamped); });
+    postToUi([clamped] { MediaSession::getInstance().setDuration(clamped); });
 }
 
 void apiSetLyrics(void* handle, const char* mainLyric, const char* transLyric) {
@@ -198,7 +167,7 @@ void apiSetLyrics(void* handle, const char* mainLyric, const char* transLyric) {
     }
     const QString main  = mainLyric ? QString::fromUtf8(mainLyric) : QString();
     const QString trans = transLyric ? QString::fromUtf8(transLyric) : QString();
-    postForHandle(handle, [main, trans] { MediaSession::getInstance().setLyrics(main, trans); });
+    postToUi([main, trans] { MediaSession::getInstance().setLyrics(main, trans); });
 }
 
 int apiSetCallbacks(void* handle, const PluginMediaCallbacks* callbacks, void* user) {
@@ -211,7 +180,7 @@ int apiSetCallbacks(void* handle, const PluginMediaCallbacks* callbacks, void* u
     }
     const bool has = callbacks != nullptr;
     // 回调状态只在 UI 线程读写（dispatch* 也在 UI 线程）。
-    postForHandle(handle, [copy, has, user] {
+    postToUi([copy, has, user] {
         state().callbacks    = copy;
         state().callbackUser = user;
         state().hasCallbacks = has;
@@ -405,17 +374,43 @@ void MediaSession::closeSession() {
 }
 
 void MediaSession::releaseFor(const QString& pluginId) {
-    {
-        QMutexLocker lock(&state().mutex);
-        if (state().handlePluginId == pluginId) {
-            state().currentHandle = 0;
-            state().handlePluginId.clear();
-        }
-    }
     if (mActive && mOwnerPluginId == pluginId) {
         info("Releasing media session of unloaded plugin '{}'.", pluginId.toStdString());
         end();
     }
+}
+
+void MediaSession::requestPlay() {
+    if (mActive) {
+        emit playRequested();
+    }
+}
+
+void MediaSession::requestPause() {
+    if (mActive) {
+        emit pauseRequested();
+    }
+}
+
+void MediaSession::requestTogglePlayPause() {
+    if (!mActive) {
+        return;
+    }
+    emit toggleRequested();
+}
+
+void MediaSession::requestNext() {
+    if (!mActive) {
+        return;
+    }
+    emit nextRequested();
+}
+
+void MediaSession::requestPrevious() {
+    if (!mActive) {
+        return;
+    }
+    emit prevRequested();
 }
 
 void MediaSession::setLyrics(const QString& mainLyric, const QString& transLyric) {

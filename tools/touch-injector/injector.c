@@ -13,6 +13,12 @@
  * 用法：
  *   injector tap  ui <ux> <uy> [--lefthand]
  *   injector swipe ui <x1> <y1> <x2> <y2> [--lefthand]
+ *   injector bksp <n>              # 退格 n 次
+ *   injector type "<ascii text>"   # 通过 uinput 键盘设备逐字符输入（小写字母/数字/空格/.-_,）
+ *   injector flicktap ui <x1> <y1> <x2> <y2> <tx> <ty> <delay_ms> [--lefthand]
+ *                                                  # 甩动后 delay_ms 再点 (tx,ty)：
+ *                                                  # 用来在「列表惯性滑行中」点某个控件，
+ *                                                  # 分两次调用时 300ms 的设备打开延迟会错过滑行窗口。
  *   injector longtap ui <ux> <uy> [--lefthand]      # 600ms 长按
  *   injector hold ui <ux> <uy> <ms> [--lefthand]    # 按住指定毫秒（可在此期间截图）
  *   injector press ui <ux> <uy> [--lefthand]        # 按下不松（配合外部脚本）
@@ -29,6 +35,10 @@
 #include <unistd.h>
 
 static int g_fd = -1;
+static int ui_width = 320;
+static int ui_height = 170;
+static int panel_height = 170;
+static int ui_top = 0;
 
 static void emit(int type, int code, int value) {
     struct input_event ev;
@@ -54,11 +64,58 @@ static void button(int down) {
 
 static void convert(int ux, int uy, int lefthand, int* raw_x, int* raw_y) {
     if (lefthand) {
-        ux = 319 - ux;
-        uy = 169 - uy;
+        ux = ui_width - 1 - ux;
+        uy = ui_height - 1 - uy;
     }
-    *raw_x = uy;
-    *raw_y = 319 - ux;
+    *raw_x = uy + ui_top;
+    *raw_y = ui_width - 1 - ux;
+}
+
+static int open_keyboard(void) {
+    g_fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (g_fd < 0) {
+        perror("open /dev/uinput");
+        return -1;
+    }
+    ioctl(g_fd, UI_SET_EVBIT, EV_KEY);
+    for (int code = KEY_1; code <= KEY_0; ++code) ioctl(g_fd, UI_SET_KEYBIT, code);
+    for (int code = KEY_A; code <= KEY_Z; ++code) ioctl(g_fd, UI_SET_KEYBIT, code);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_SPACE);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_DOT);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_COMMA);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_MINUS);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_ENTER);
+    ioctl(g_fd, UI_SET_KEYBIT, KEY_BACKSPACE);
+
+    struct uinput_user_dev udev;
+    memset(&udev, 0, sizeof(udev));
+    snprintf(udev.name, UINPUT_MAX_NAME_SIZE, "penmods-keyboard");
+    udev.id.bustype = BUS_USB;
+    udev.id.vendor  = 0x1234;
+    udev.id.product = 0x5679;
+    udev.id.version = 1;
+    if (write(g_fd, &udev, sizeof(udev)) != (ssize_t)sizeof(udev)) {
+        perror("write uinput_user_dev");
+        return -1;
+    }
+    if (ioctl(g_fd, UI_DEV_CREATE) < 0) {
+        perror("UI_DEV_CREATE");
+        return -1;
+    }
+    usleep(300000); // 等 Weston 打开设备
+    return 0;
+}
+
+// 只覆盖验证界面时够用的 ASCII 子集（小写字母、数字、空格、. , -）
+static int key_code_for(char c) {
+    if (c >= 'a' && c <= 'z') return KEY_A + (c - 'a');
+    if (c >= '1' && c <= '9') return KEY_1 + (c - '1');
+    if (c == '0') return KEY_0;
+    if (c == ' ') return KEY_SPACE;
+    if (c == '.') return KEY_DOT;
+    if (c == ',') return KEY_COMMA;
+    if (c == '-') return KEY_MINUS;
+    return -1;
 }
 
 static int open_device(void) {
@@ -81,9 +138,9 @@ static int open_device(void) {
     udev.id.product = 0x5678;
     udev.id.version = 1;
     udev.absmin[ABS_X] = 0;
-    udev.absmax[ABS_X] = 170;
+    udev.absmax[ABS_X] = panel_height - 1;
     udev.absmin[ABS_Y] = 0;
-    udev.absmax[ABS_Y] = 320;
+    udev.absmax[ABS_Y] = ui_width - 1;
     if (write(g_fd, &udev, sizeof(udev)) != (ssize_t)sizeof(udev)) {
         perror("write uinput_user_dev");
         return -1;
@@ -97,11 +154,63 @@ static int open_device(void) {
 }
 
 int main(int argc, char** argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s tap|longtap|swipe|flicktap|hold|press|release ui args... [--lefthand]\n"
+                        "       %s type \"<ascii text>\" | bksp <n>\n", argv[0], argv[0]);
+        return 2;
+    }
+    const char* cmd = argv[1];
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--ydp03x") == 0) {
+            ui_width = 800;
+            ui_height = 254;
+            panel_height = 480;
+            ui_top = 113;
+        }
+    }
+    if (strcmp(cmd, "type") == 0) {
+        const char* text = argv[2];
+        if (open_keyboard() < 0) return 1;
+        for (const char* p = text; *p; ++p) {
+            int code = key_code_for(*p);
+            if (code < 0) {
+                fprintf(stderr, "unsupported character: '%c'\n", *p);
+                continue;
+            }
+            emit(EV_KEY, code, 1);
+            emit(EV_SYN, SYN_REPORT, 0);
+            usleep(12000);
+            emit(EV_KEY, code, 0);
+            emit(EV_SYN, SYN_REPORT, 0);
+            usleep(12000);
+        }
+        usleep(60000);
+        ioctl(g_fd, UI_DEV_DESTROY);
+        close(g_fd);
+        return 0;
+    }
+
+    if (strcmp(cmd, "bksp") == 0) {
+        int count = argc > 2 ? atoi(argv[2]) : 1;
+        if (open_keyboard() < 0) return 1;
+        for (int i = 0; i < count; ++i) {
+            emit(EV_KEY, KEY_BACKSPACE, 1);
+            emit(EV_SYN, SYN_REPORT, 0);
+            usleep(12000);
+            emit(EV_KEY, KEY_BACKSPACE, 0);
+            emit(EV_SYN, SYN_REPORT, 0);
+            usleep(12000);
+        }
+        usleep(60000);
+        ioctl(g_fd, UI_DEV_DESTROY);
+        close(g_fd);
+        return 0;
+    }
+
     if (argc < 4) {
         fprintf(stderr, "usage: %s tap|longtap|swipe ui args... [--lefthand]\n", argv[0]);
         return 2;
     }
-    const char* cmd = argv[1];
     int         lefthand = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--lefthand") == 0) lefthand = 1;
@@ -109,10 +218,24 @@ int main(int argc, char** argv) {
 
     int ux1, uy1, ux2, uy2;
     int is_swipe   = strcmp(cmd, "swipe") == 0;
+    int is_flicktap = strcmp(cmd, "flicktap") == 0;
     int is_release = strcmp(cmd, "release") == 0;
     int hold_ms    = 0;
     if (strcmp(cmd, "hold") == 0) hold_ms = atoi(argv[5]);
-    if (is_swipe) {
+    int tap_x = 0, tap_y = 0, tap_delay_ms = 0;
+    if (is_flicktap) {
+        if (argc < 10) {
+            fprintf(stderr, "flicktap needs 4 swipe coords, 2 tap coords and a delay\n");
+            return 2;
+        }
+        ux1         = atoi(argv[3]);
+        uy1         = atoi(argv[4]);
+        ux2         = atoi(argv[5]);
+        uy2         = atoi(argv[6]);
+        tap_x       = atoi(argv[7]);
+        tap_y       = atoi(argv[8]);
+        tap_delay_ms = atoi(argv[9]);
+    } else if (is_swipe) {
         if (argc < 7) {
             fprintf(stderr, "swipe needs 4 coords\n");
             return 2;
@@ -146,7 +269,7 @@ int main(int argc, char** argv) {
     usleep(50000);
     button(1);
 
-    if (is_swipe) {
+    if (is_swipe || is_flicktap) {
         const int steps = 24;
         for (int i = 1; i <= steps; ++i) {
             int x = rx + (rx2 - rx) * i / steps;
@@ -169,6 +292,18 @@ int main(int argc, char** argv) {
 
     button(0);
     usleep(60000);
+
+    if (is_flicktap) {
+        int trx, try_;
+        convert(tap_x, tap_y, lefthand, &trx, &try_);
+        usleep((useconds_t)tap_delay_ms * 1000);
+        move_raw(trx, try_);
+        usleep(30000);
+        button(1);
+        usleep(50000);
+        button(0);
+        usleep(60000);
+    }
 
     ioctl(g_fd, UI_DEV_DESTROY);
     close(g_fd);

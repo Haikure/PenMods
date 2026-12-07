@@ -12,13 +12,14 @@
 
 #include "Version.h"
 
+#include <QSaveFile>
 #include <set>
 
 namespace fs = std::filesystem;
 
 namespace mod {
 
-std::string get_config_path() { return (util::getModuleFileInfo().absolutePath() + "config.json").toStdString(); }
+std::string get_config_path() { return (util::getStateDirectory() + "config.json").toStdString(); }
 
 Config::Config() : Logger("Config") {
 
@@ -26,6 +27,11 @@ Config::Config() : Logger("Config") {
 
     mData = {
         {"version", VERSION_CONFIG},
+        {"updater", {
+            {"manifest_url", ""}, {"github_proxy", ""},
+            {"auto_check", true}, {"auto_download", false},
+            {"component_auto", {{"core", true}, {"player", false}, {"mathjax", false}, {"ppocr", false}}}
+        }},
         {"column_db", {
              {"patch", true}
         }},
@@ -76,6 +82,11 @@ Config::Config() : Logger("Config") {
                 {"ASound", "info"}
             }}
         }},
+        {"ai_translation", {
+            {"enabled", false},
+            {"model_id", ""},
+            {"timeout_ms", 15000}
+        }},
         {"query", {
             {"lower_scan", false},
             {"type_by_hand", true}
@@ -94,6 +105,22 @@ Config::Config() : Logger("Config") {
             {"suspend_duration", 600},
             {"performance_mode", 0}
         }},
+        // 各输出路径使用独立的百分比上限，未知输出取最严格的上限。
+        {"volume_guard", {
+            {"enabled", true},
+            {"speaker", 70},
+            {"analog_headphone", 50},
+            {"usb_headphone", 50},
+            {"bluetooth", 50}
+        }},
+        // Type-C 耳机线控：默认开启“检测到明确媒体键设备才动作”，插拔/异常安全；
+        // enabled=false 可完全关闭（不打开任何 /dev/input 设备）；
+        // handle_volume=false 只关音量接管（厂商脚本修复后可用），播放/暂停等仍保留。
+        {"headset", {
+            {"enabled", true},
+            {"auto_detect", true},
+            {"handle_volume", true}
+        }},
         {"locker", {
             {"enabled", false},
             {"password", "abcd"},
@@ -103,6 +130,8 @@ Config::Config() : Logger("Config") {
                 {"reset_page", true},
                 {"dev_setting", false},
                 {"filemanager",false},
+                {"plugin_manager", true},
+                {"filemanager_root", true},
                 {"antiembs_deactivate", false}
             }}
         }},
@@ -111,7 +140,8 @@ Config::Config() : Logger("Config") {
             {"low_voice", false},
             {"no_auto_pron", false},
             {"fast_hide_music", false},
-            {"fast_mute", false}
+            {"fast_mute", false},
+            {"boot_mute", false}
         }},
         {"serv", {
             {"ssh_autorun", false},
@@ -127,7 +157,8 @@ Config::Config() : Logger("Config") {
             {"show_hidden_files", false},
             {"pause_on_scan", false},
             {"hide_floating_window", false},
-            {"quick_panel_music_view", false}
+            {"quick_panel_music_view", false},
+            {"remember_playback_progress", false}
         }},
         {"wallpaper", {
             {"mode", 0},
@@ -137,26 +168,29 @@ Config::Config() : Logger("Config") {
             {"last_wallpaper", ""}
         }},
         {"capture", {
-            {"enabled", false}
+            {"enabled", false},
+            {"default_stitch_direction", "vertical"},
+            {"default_crop_mode", "upper"},
+            {"region_defaults_version", 1}
         }},
         {"keyboard", {
             {"layout", "native"}
         }},
-        {"updater", {
-            {"ydp03x_source", ""}
-        }},
         {"ai", {
             {"auto_send_scan", true},
+            // 扫描结束后的默认行为：send / input / capture / off
+            // （auto_send_scan 仅作为旧版回退兼容字段继续写，见 KeyBoard::setScanBehavior）
+            {"scan_behavior", "send"},
             {"speech_assistant", false},
             {"streaming", true},
             {"bubble_render_mode", "full"},
             {"models", json::array({
                 json{
-                    {"id",          "deepseek-v4-flash"},
-                    {"name",        "DeepSeek Chat"},
+                    {"id",          "deepseek-flash"},
+                    {"name",        "DeepSeek V4.1 Flash"},
                     {"provider",    "DeepSeek"},
                     {"endpoint",    "https://api.deepseek.com/v1/chat/completions"},
-                    {"modelId",     "deepseek-v4-flash"},
+                    {"modelId",     "deepseek-flash"},
                     {"apiProtocol", "chat_completions"},
                     {"apiKey",      ""},
                     {"temperature", 0.7},
@@ -164,20 +198,31 @@ Config::Config() : Logger("Config") {
                     {"reasoningEffort", ""},
                     {"nativeWebSearchEnabled", false},
                     {"nativeWebSearchProvider", "auto"},
+                    {"deepseekAdapter", false},
                     {"capabilities", json{
                         {"text",      true},
                         {"vision",    false},
                         {"audio",     false},
                         {"toolCall",  false},
                         {"reasoning",       false},
-                        {"imageGeneration", false}
+                        {"imageGeneration", false},
+                        {"nativeWebTools",  false},
+                        {"fileParsing",     false},
+                        {"readUrl",         false},
+                        {"sessionTitle",    false},
+                        {"metaMarker",      false}
                     }},
                     {"extraParams", ""},
                     {"proxyVisionModelId", ""},
                     {"proxyVisionPrompt", "请详细描述这张图片的内容。如果图片中有文字，请完整转录。"}
                 }
             })},
-            {"activeModelId", "deepseek-v4-flash"},
+            {"activeModelId", "deepseek-flash"},
+            {"auto_title", {
+                {"enabled", false},
+                {"modelId", ""},
+                {"frequency", 0} // 0: first completed round only; 3: every three completed rounds
+            }},
             {"prompts", json::array({
                 json{
                     {"id",      "default"},
@@ -186,6 +231,32 @@ Config::Config() : Logger("Config") {
                 }
             })},
             {"activePromptId", "default"},
+            // 需求 10：DeepSeek 语音识别接管。
+            //   enabled           接管开关（默认关闭；关闭时不装任何 hook，行为与原生一致）
+            //   deepseek_api_key  本页专用 key；为空时依次回退到 ai.search.deepseek_api_key
+            //                     和当前活动模型（且其 endpoint 指向 api.deepseek.com）的 apiKey
+            //   model             仅作记录，接口路径固定是 /v1/tools/asr
+            //   timeout_ms        单次识别等待上限
+            //   max_record_ms     单次采集上限（DeepSeek 接口本身限制 120 秒）
+            {"asr", {
+                {"enabled", false},
+                {"deepseek_api_key", ""},
+                {"model", "deepseek-asr"},
+                {"timeout_ms", 20000},
+                {"max_record_ms", 45000}
+            }},
+            {"search", {
+                {"provider", "off"},
+                {"enabled", false},
+                {"native_enabled", true},
+                {"count", 5},
+                {"need_content", false},
+                {"max_chars", 6000},
+                {"tavily_api_key", ""},
+                {"tavily_search_depth", "advanced"},
+                {"deepseek_api_key", ""},
+                {"deepseek_base_url", "https://api.deepseek.com"}
+            }},
             {"tavily", {
                 {"api_key",      ""},
                 {"search_depth", "advanced"},
@@ -193,14 +264,17 @@ Config::Config() : Logger("Config") {
                 {"enabled",      false}
             }},
             {"shell_tool", {
+                // off | confirm | automatic。默认 off；旧配置只有 enabled 时按
+                // enabled=true -> confirm 兼容，绝不会自动升级为 automatic。
+                {"mode", "off"},
                 {"enabled",   false},
                 {"timeout_ms", 10000},
                 {"max_output_bytes", 4096},
+                {"max_concurrent", 2},
                 {"blocklist", json::array()}
             }},
             {"math_render", {
-                {"enabled",     false},
-                {"server_path", ""}
+                {"enabled", false}
             }}
         }}
     };
@@ -225,9 +299,11 @@ bool Config::write(const std::string& name, json content, bool saveImmediately) 
     if (mData.find(name) == mData.end()) {
         return false;
     }
-    mData[name] = std::move(content);
-    if (saveImmediately) {
-        _save();
+    auto previous = std::move(mData[name]);
+    mData[name]   = std::move(content);
+    if (saveImmediately && !_save()) {
+        mData[name] = std::move(previous);
+        return false;
     }
     return true;
 }
@@ -291,7 +367,10 @@ bool Config::_update(json& data) {
         if (data["version"] < 131) {
             if (data.contains("ai")) {
                 if (!data["ai"].contains("models") || !data["ai"]["models"].is_array()) {
-                    auto& cb                    = data["ai"]["chatbot"];
+                    // `ai.chatbot` 可能不存在：对 null 调 value() 会抛 type_error，被 _load() 的
+                    // catch(...) 吞掉后整个配置被当损坏重置（用户数据静默丢失），所以退回空对象。
+                    const bool hasLegacyChatbot = data["ai"].contains("chatbot") && data["ai"]["chatbot"].is_object();
+                    const json cb               = hasLegacyChatbot ? data["ai"]["chatbot"] : json::object();
                     data["ai"]["models"]        = json::array({
                         json{
                              {"id", cb.value("model", "deepseek-chat")},
@@ -352,8 +431,36 @@ bool Config::_load() {
         }
         info("Saving configuration...");
     }
-    mData = std::move(tmp);
-    if (_fill_missing_defaults(mData, mDefaults)) {
+    mData                       = std::move(tmp);
+    bool updaterSourceMigrated = false;
+#if PL_BUILD_YDP03X
+    if (mData.contains("updater") && mData["updater"].is_object()) {
+        auto& updater = mData["updater"];
+        if (!updater.contains("manifest_url") && updater.contains("ydp03x_source")
+            && updater["ydp03x_source"].is_string()) {
+            updater["manifest_url"] = updater["ydp03x_source"];
+            updaterSourceMigrated = true;
+        }
+    }
+#endif
+    const bool legacyAiUpgraded = _upgrade_legacy_ai_defaults(mData);
+    // ai.auto_send_scan(bool) → ai.scan_behavior(string)。必须在
+    // _fill_missing_defaults 之前跑：默认值一旦先写进去，老的"关闭"状态会被抹成 send。
+    const bool scanBehaviorUpgraded = _upgrade_scan_behavior(mData);
+    // Older capture defaults exported both native representations of the same scan.
+    // Migrate once; an explicit full-image choice made afterwards must survive restarts.
+    bool captureCropUpgraded = false;
+    if (mData.contains("capture") && mData["capture"].is_object()
+        && !mData["capture"].contains("region_defaults_version")) {
+        auto& capture = mData["capture"];
+        if (capture.value("default_crop_mode", std::string("none")) == "none") {
+            capture["default_crop_mode"] = "upper";
+        }
+        capture["region_defaults_version"] = 1;
+        captureCropUpgraded = true;
+    }
+    if (_fill_missing_defaults(mData, mDefaults) || legacyAiUpgraded || captureCropUpgraded
+        || scanBehaviorUpgraded || updaterSourceMigrated) {
         info("Filling missing default keys, saving...");
         _save();
     }
@@ -361,14 +468,62 @@ bool Config::_load() {
     return true;
 }
 
-bool Config::_save() {
-    std::ofstream ofile;
-    ofile.open(get_config_path());
-    if (ofile.good()) {
-        ofile << mData.dump(4);
-        return true;
+// 「扫描结果快速发送」布尔开关升级为四态「默认扫描行为」。
+// 老配置只有 auto_send_scan：true → send，false → off。已经存在 scan_behavior 的配置
+// 一律不碰（用户在新版里选过 input/capture 之后不能因为老字段被改回去）。
+bool Config::_upgrade_scan_behavior(json& data) {
+    if (!data.contains("ai") || !data["ai"].is_object()) return false;
+    auto& ai = data["ai"];
+    if (ai.contains("scan_behavior") && ai["scan_behavior"].is_string()) return false;
+
+    std::string behavior = "send";
+    if (ai.contains("auto_send_scan") && ai["auto_send_scan"].is_boolean()) {
+        behavior = ai["auto_send_scan"].get<bool>() ? "send" : "off";
     }
-    return false;
+    ai["scan_behavior"] = behavior;
+    info("扫描结果处理方式已迁移为 scan_behavior={}", behavior);
+    return true;
+}
+
+// 出厂默认模型改名 deepseek-v4-flash → deepseek-flash：`ai.models` 是数组（叶子节点），
+// `_fill_missing_defaults` 碰不到它，只能加载时判一次（改默认值不该动 VERSION_CONFIG，换过后即不再命中）。
+bool Config::_upgrade_legacy_ai_defaults(json& data) {
+    if (!data.contains("ai") || !data["ai"].is_object()) return false;
+    auto& ai = data["ai"];
+    if (!ai.contains("models") || !ai["models"].is_array() || ai["models"].size() != 1) return false;
+
+    auto& model = ai["models"][0];
+    if (!model.is_object()) return false;
+
+    // 只升级"出厂预设一字未动"的配置：自建过模型、填过 key、改过名字/端点（例如换成中转地址，
+    // 那个端点未必有 deepseek-flash）时保持原样。`deepseek-chat` 是 v130→131 迁移补的出厂 id。
+    const std::string legacyIds[] = {"deepseek-v4-flash", "deepseek-chat"};
+    std::string       legacyId;
+    for (const auto& candidate : legacyIds) {
+        if (model.value("id", "") == candidate && model.value("modelId", "") == candidate) {
+            legacyId = candidate;
+            break;
+        }
+    }
+    if (legacyId.empty()) return false;
+    if (model.value("name", "") != "DeepSeek Chat") return false;
+    if (model.value("endpoint", "") != "https://api.deepseek.com/v1/chat/completions") return false;
+    if (!model.value("apiKey", "").empty()) return false;
+
+    model["id"]      = "deepseek-flash";
+    model["modelId"] = "deepseek-flash";
+    model["name"]    = "DeepSeek V4.1 Flash";
+    if (ai.value("activeModelId", "") == legacyId) {
+        ai["activeModelId"] = "deepseek-flash";
+    }
+    info("出厂默认模型已升级为 deepseek-flash");
+    return true;
+}
+
+bool Config::_save() {
+    const auto bytes = QByteArray::fromStdString(mData.dump(4));
+    QSaveFile  file(QString::fromStdString(get_config_path()));
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
 
 // 递归补充 target 中缺失的默认键，保留 target 中已有的值和多余的键

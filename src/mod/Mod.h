@@ -23,6 +23,8 @@ class Mod : public QObject, public Singleton<Mod> {
     Q_PROPERTY(QString buildInfo READ getBuildInfoStr NOTIFY buildInfoChanged)
     Q_PROPERTY(bool voiceChatEnabled READ getVoiceChatEnabled WRITE setVoiceChatEnabled NOTIFY voiceChatEnabledChanged)
     Q_PROPERTY(QString pendingVoiceChatText READ getPendingVoiceChatText WRITE setPendingVoiceChatText NOTIFY pendingVoiceChatTextChanged)
+    Q_PROPERTY(QString pendingAiFollowupContext READ getPendingAiFollowupContext WRITE setPendingAiFollowupContext NOTIFY pendingAiFollowupContextChanged)
+    Q_PROPERTY(bool applicationRestartPending READ isApplicationRestartPending NOTIFY applicationRestartPendingChanged)
 
 public:
     // 为属性变更添加信号
@@ -31,6 +33,8 @@ public:
     Q_SIGNAL void buildInfoChanged();
     Q_SIGNAL void voiceChatEnabledChanged();
     Q_SIGNAL void pendingVoiceChatTextChanged();
+    Q_SIGNAL void pendingAiFollowupContextChanged();
+    Q_SIGNAL void applicationRestartPendingChanged();
 
     void onUiCompleted() const;
 
@@ -48,22 +52,40 @@ public:
 
     Q_INVOKABLE void uninstall();
 
+    // 旧语义：异常结束当前进程（uninstall 依赖），保留不动。
     Q_INVOKABLE void softReboot();
 
+    // 重启整机（Linux reboot），与应用进程重启区分开。
     Q_INVOKABLE void reboot();
+
+    /// 受控地重启 YoudaoDictPen 应用进程（不是整机 reboot）。
+    /// 会先把内存状态落盘、延迟约 1.5s 后执行 `sync; killall YoudaoDictPen`，
+    /// 由 guardian_run 重新拉起应用。首次调用返回 true；已有待执行的重启时返回 false。
+    Q_INVOKABLE bool restartApplication();
+
+    [[nodiscard]] bool isApplicationRestartPending() const;
 
     bool getVoiceChatEnabled() const;
     void setVoiceChatEnabled(bool enabled);
     QString getPendingVoiceChatText() const;
     void setPendingVoiceChatText(const QString& text);
+    /// 词典页"追问AI"跳转时携带的上下文（JSON 字符串，纯内存、不落盘）。
+    /// 只由 YDictPage.qml 写入、ChatAssistant.qml 一次性取走；取走后清空。
+    QString getPendingAiFollowupContext() const;
+    void setPendingAiFollowupContext(const QString& context);
 
 private:
     friend Singleton<Mod>;
     explicit Mod();
 
-    std::string mClassName = "mod";
-    bool mVoiceChatEnabled = false;
-    QString mPendingVoiceChatText;
+    void _performApplicationRestart();
+    void _onApplicationRestartWatchdog();
+
+    std::string mClassName        = "mod";
+    bool        mVoiceChatEnabled = false;
+    QString     mPendingVoiceChatText;
+    QString     mPendingAiFollowupContext;
+    bool        mApplicationRestartPending = false;
 };
 
 } // namespace mod

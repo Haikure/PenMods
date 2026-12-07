@@ -2,6 +2,16 @@ build/*
 .cache
 .vscode
 .xmake
+__pycache__/
+*.pyc
+# Editable resource trees are restored from the committed rcc headers.
+/resource/models/*/*
+!/resource/models/*/qrc_qml.h
 mathjax-server/node_modules
 mathjax-server/dist
 mathjax-server/package-lock.json
+
+# tools/ppocr-backend: fetched deps and build output
+/tools/ppocr-backend/build/
+/tools/ppocr-backend/vendor/
+/tools/ppocr-backend/dist/

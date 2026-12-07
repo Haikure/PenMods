@@ -10,6 +10,9 @@
 
 #include "mod/Config.h"
 
+#include <QJsonObject>
+#include <QStringList>
+
 namespace mod {
 
 class NetworkSettings : public QObject, public Singleton<NetworkSettings> {
@@ -29,6 +32,7 @@ private:
     Q_PROPERTY(QString localIpAddress READ getLocalIpAddress NOTIFY networkChanged);
     Q_PROPERTY(QString netGateway READ getNetGateway NOTIFY networkChanged);
     Q_PROPERTY(QString dns READ getDNS NOTIFY networkChanged);
+    Q_PROPERTY(QStringList savedWifiNetworks READ savedWifiNetworks NOTIFY savedWifiNetworksChanged);
 
 public:
     Q_INVOKABLE void refresh() { emit networkChanged(); }
@@ -55,6 +59,11 @@ public:
     [[nodiscard]] QString getNetGateway() const;
     [[nodiscard]] QString getDNS() const;
 
+    [[nodiscard]] QStringList savedWifiNetworks() const;
+    Q_INVOKABLE QString       savedWifiPassword(const QString& ssid) const;
+    Q_INVOKABLE bool          saveWifiPassword(const QString& ssid, const QString& password);
+    Q_INVOKABLE bool          forgetWifiPassword(const QString& ssid);
+
 signals:
 
     void proxyEnabledChanged();
@@ -65,6 +74,7 @@ signals:
     void proxyPasswordChanged();
 
     void networkChanged();
+    void savedWifiNetworksChanged();
 
 private:
     friend Singleton<NetworkSettings>;
@@ -80,7 +90,10 @@ private:
     QString mProxyUserName;
     QString mProxyPassword;
 
+    QJsonObject mSavedWifiPasswords;
+
     void _refreshApplicationProxy();
+    bool _writeWifiPasswords(const QJsonObject& passwords);
 };
 
 } // namespace mod

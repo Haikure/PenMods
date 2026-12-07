@@ -6,46 +6,51 @@
 
 #pragma once
 
+#include "PlaybackProgress.h"
+
 namespace mod::filemanager {
 
 class ExternalPlayer : public QObject, public Singleton<ExternalPlayer> {
     Q_OBJECT
 
-    Q_PROPERTY(QString path READ getOpeningPath NOTIFY mediaChanged)
-    Q_PROPERTY(QString title READ getTitle NOTIFY mediaChanged)
-    Q_PROPERTY(QString subtitlePath READ getSubtitlePath NOTIFY mediaChanged)
-    Q_PROPERTY(bool hasEmbeddedPlayer READ hasEmbeddedPlayer NOTIFY mediaChanged)
-    Q_PROPERTY(uint requestId READ requestId NOTIFY mediaChanged)
-    Q_PROPERTY(bool fallbackActive READ fallbackActive NOTIFY fallbackChanged)
-    Q_PROPERTY(QString fallbackError READ fallbackError NOTIFY fallbackChanged)
+    Q_PROPERTY(QString path READ getOpeningPath NOTIFY mediaChanged);
+    Q_PROPERTY(QString title READ getTitle NOTIFY mediaChanged);
+    Q_PROPERTY(QString subtitlePath READ getSubtitlePath NOTIFY mediaChanged);
+    Q_PROPERTY(qint64 resumePosition READ resumePosition NOTIFY mediaChanged)
+
+    /// 内嵌播放器（QML 插件）是否已部署。QML 页面据此决定加载哪套界面：
+    /// 没有插件时退回"拉起 mpv + 占位页"的老行为。
+    Q_PROPERTY(bool hasEmbeddedPlayer READ hasEmbeddedPlayer CONSTANT)
 
 public:
-    Q_INVOKABLE void open(const QString& path);
-    Q_INVOKABLE bool fallbackToMpv(uint requestId, const QString& reason, double position = 0);
-    Q_INVOKABLE void close(uint requestId);
+    Q_INVOKABLE void open(const QString& fileName, bool resume = false);
+    Q_INVOKABLE bool fallbackToMpv();
+    Q_INVOKABLE void saveProgress(qint64 position, qint64 duration);
+    Q_INVOKABLE void finishProgress();
 
-    [[nodiscard]] QString getOpeningPath() const;
-    [[nodiscard]] QString getTitle() const;
-    [[nodiscard]] QString getSubtitlePath() const;
-    [[nodiscard]] bool    hasEmbeddedPlayer() const;
-    [[nodiscard]] uint    requestId() const { return mRequestId; }
-    [[nodiscard]] bool    fallbackActive() const { return mFallbackActive; }
-    [[nodiscard]] QString fallbackError() const { return mFallbackError; }
+    QString getOpeningPath();
+
+    /// 供播放页显示的标题（不含扩展名的文件名）
+    QString getTitle();
+
+    /// 同目录同名的 .ass/.lrc 字幕（file:// URL），没有则返回空串
+    QString getSubtitlePath();
+
+    [[nodiscard]] bool hasEmbeddedPlayer() const;
+    qint64             resumePosition() const { return mResumePosition; }
 
 signals:
+
+    void mediaAboutToChange();
     void mediaChanged();
-    void fallbackChanged();
 
 private:
     friend Singleton<ExternalPlayer>;
     explicit ExternalPlayer();
 
-    QString mOpeningPath;
-    QString mFallbackError;
-    uint    mRequestId         = 0;
-    bool    mOpen              = false;
-    bool    mFallbackAttempted = false;
-    bool    mFallbackActive    = false;
+    QString                     mOpeningFilePath;
+    PlaybackProgress::MediaFile mProgressMedia;
+    qint64                      mResumePosition{0};
 };
 
 } // namespace mod::filemanager

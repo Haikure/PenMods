@@ -5,60 +5,45 @@
  */
 
 #include "Updater.h"
-#include "mod/Config.h"
+#include "UpdateRelease.h"
 
 #include "base/YPointer.h"
 
-#include "common/Downloader.h"
 #include "common/Event.h"
 #include "common/Utils.h"
 #include "common/util/System.h"
-
-#include <QCryptographicHash>
-#include <QDir>
-#include <QProcess>
-#include <QQmlContext>
+#include "mod/Config.h"
+#include "mod/UpdateCenter.h"
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
-#include <QStorageInfo>
+#include <QTimer>
+#include <QJsonDocument>
 #include <QUrl>
 
-#define UH_TEMP_PATH    "/tmp/modupdate/"
-#define UH_TEMP_DIRNAME "modupdate"
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QQmlContext>
+#include <QSaveFile>
+#include <QStorageInfo>
+#include <tuple>
+
+#define UH_TEMP_PATH "/tmp/modupdate/"
 
 #if PL_BUILD_YDP02X
 #define UH_MAIN_URL "https://cdn.jsdelivr.net/gh/lyrecoul/penmods-ota@main/updates.json"
+#else
+#define UH_MAIN_URL ""
 #endif
 
 namespace mod {
-
 namespace {
-[[maybe_unused]] bool isThirdGenerationLibrary(const QString& path) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-    const QByteArray header = file.read(20);
-    if (header.size() != 20
-        || header.left(4)
-               != QByteArray(
-                   "\x7f"
-                   "ELF",
-                   4
-               )
-        || header[4] != 2 || header[5] != 1 || header[16] != 3 || header[17] != 0
-        || static_cast<unsigned char>(header[18]) != 183 || header[19] != 0)
-        return false;
-    const QByteArray marker("PenMods.Platform=YDP03X");
-    QByteArray       tail;
-    while (!file.atEnd()) {
-        tail += file.read(65536);
-        if (tail.contains(marker)) return true;
-        tail = tail.right(marker.size() - 1);
-    }
-    return false;
+bool validSource(const QString& text);
 }
-} // namespace
 
 Updater::Updater() : Logger("Updater") {
-    mSource = QString::fromStdString(Config::getInstance().read("updater").value("ydp03x_source", std::string()));
     connect(&Event::getInstance(), &Event::uiCompleted, this, &Updater::onUiCompleted);
     connect(&Event::getInstance(), &Event::beforeUiInitialization, [this](QQuickView& view, QQmlContext* context) {
         context->setContextProperty("updater", this);
@@ -81,320 +66,388 @@ bool Version::operator>(const Version b) const {
 
 bool Version::operator<(const Version b) const { return b > *this; }
 
-QString Updater::source() const {
-#if PL_BUILD_YDP02X
-    return QStringLiteral(UH_MAIN_URL);
-#else
-    return mSource;
-#endif
-}
+QString Updater::_cachePath() const { return QDir(util::getStateDirectory()).filePath("ota-manifest.json"); }
 
-void Updater::setSource(const QString& value) {
-    if (busy()) return;
-    const auto address = value.trimmed();
-    const QUrl url(address);
-    if (!address.isEmpty()
-        && (!url.isValid() || url.host().isEmpty() || (url.scheme() != "https" && url.scheme() != "http"))) {
-        showToast("请输入有效的更新清单网址", "#E9900C");
-        return;
+bool Updater::_restoreManifest() { return !mCachedManifest.isEmpty() && _parseManifest(mCachedManifest); }
+
+bool Updater::_loadManifestCache() {
+    QFile file(_cachePath());
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024) return false;
+    try {
+        const auto cache = json::parse(file.readAll().toStdString());
+        if (cache.at("source").get<std::string>() != manifestUrl().toStdString()) return false;
+        const auto data = QByteArray::fromStdString(cache.at("manifest").dump());
+        const auto time = QDateTime::fromSecsSinceEpoch(cache.at("saved_at").get<qint64>()).toLocalTime();
+        if (data.size() > 1024 * 1024 || !_parseManifest(data)) return false;
+        mCachedManifest  = data;
+        mCacheTime       = time.toString("yyyy-MM-dd HH:mm");
+        mCacheFetchedAt  = time;
+        mSourceConnected = false;
+        mSourceStatus    = "使用已缓存的更新清单";
+        emit sourceStatusChanged();
+        emit manifestReady(data);
+        return true;
+    } catch (const std::exception&) {
+        return false;
     }
-    mSource                 = address;
-    auto config             = Config::getInstance().read("updater");
-    config["ydp03x_source"] = address.toStdString();
-    Config::getInstance().write("updater", std::move(config));
-    mLatestObject    = json();
-    mInfo.mOtaStatus = LATEST_VERSION;
-    mInfo.mLatestStr.clear();
-    mInfo.mUpdateNote.clear();
-    emit stateChanged();
 }
 
-bool Updater::busy() const {
-    return mInfo.mOtaStatus == CHECKING || mInfo.mOtaStatus == DOWNLOADING || mInfo.mOtaStatus == MD5_CHECKING
-        || mInfo.mOtaStatus == INSTALLING;
+void Updater::_saveManifestCache(const QByteArray& data) {
+    mCachedManifest  = data;
+    const auto now   = QDateTime::currentDateTime();
+    mCacheTime       = now.toString("yyyy-MM-dd HH:mm");
+    mCacheFetchedAt  = now;
+    const json cache = {
+        {"source",   manifestUrl().toStdString()    },
+        {"saved_at", now.toSecsSinceEpoch()         },
+        {"manifest", json::parse(data.toStdString())}
+    };
+    const auto bytes = QByteArray::fromStdString(cache.dump());
+    QSaveFile  file(_cachePath());
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        warn("Cannot persist OTA manifest cache; keeping the in-memory copy");
+    emit manifestReady(data);
 }
 
-QString Updater::statusText() const {
-    if (source().isEmpty()) return QStringLiteral("未设置三代更新源");
-    switch (mInfo.mOtaStatus) {
-    case CHECKING:
-        return QStringLiteral("正在检查更新");
-    case HAS_NEW_VERSION:
-        return QStringLiteral("有可用更新");
-    case DOWNLOADING:
-        return QStringLiteral("正在下载");
-    case DOWNLOAD_FINISHED:
-        return QStringLiteral("下载完成，可以安装");
-    case MD5_CHECKING:
-        return QStringLiteral("正在校验更新包");
-    case INSTALLING:
-        return QStringLiteral("正在安装");
-    case INSTALL_SUCCESSFULLY:
-        return QStringLiteral("安装完成，请重新启动应用");
-    case LATEST_VERSION:
-        return mInfo.mLatestStr.isEmpty() ? QStringLiteral("尚未检查") : QStringLiteral("已是最新版本");
-    case ERROR_LOW_BATTERY:
-        return QStringLiteral("电量不足");
-    case ERROR_NO_ENOUGH_MEMORY:
-        return QStringLiteral("可用空间不足");
-    case ERROR_MD5_CHECK:
-        return QStringLiteral("更新包校验失败");
-    case DOWNLOAD_FAILED:
-        return QStringLiteral("下载失败");
-    case INSTALL_FAILED:
-        return QStringLiteral("安装失败");
-    default:
-        return QStringLiteral("更新检查失败，请检查网络或更新清单");
+void Updater::ensureChecked() {
+    if (mBusy || hasManifest() || mCheckCancelled) return;
+    if (!mCacheAttempted) {
+        mCacheAttempted = true;
+        if (_loadManifestCache()) return;
     }
+    check();
+}
+
+void Updater::cancelCheck() {
+    if (!mBusy || mDownloading) return;
+    ++mRequestSeq;
+    mCandidates.clear();
+    if (mReply) {
+        auto* reply = mReply.data();
+        mReply.clear();
+        disconnect(reply, nullptr, this, nullptr);
+        reply->abort();
+        reply->manager()->deleteLater();
+    }
+    const bool restored = _restoreManifest();
+    mCheckCancelled     = !restored;
+    mSourceConnected    = false;
+    mSourceStatus       = restored ? "检测已取消，保留缓存清单" : "检测已取消";
+    _finishRequest(restored ? mInfo.mOtaStatus : LATEST_VERSION);
 }
 
 void Updater::check() {
-    if (busy()) return;
-    if (source().isEmpty()) {
-        showToast("请先设置三代独立更新清单地址", "#E9900C");
-        return;
-    }
-    info("Starting to check update...");
-    QFile     battery("/sys/class/power_supply/battery/capacity");
-    bool      knownPower = false;
-    const int power =
-        battery.open(QIODevice::ReadOnly) ? QString::fromUtf8(battery.readAll()).trimmed().toInt(&knownPower) : 0;
-    if (knownPower && power < 10) {
-        error("Checking for updates stalled: Low battery.");
+    if (mBusy) return;
+    auto power = PEN_CALL(uint32, "_ZN15YBatteryManager5powerEv", void*)(YPointer<YBatteryManager>::getInstance());
+    if (power < 10) {
         _setOtaStatus(ERROR_LOW_BATTERY);
         return;
     }
-    _setOtaStatus(CHECKING);
     _cleanupTemp();
-    Downloader::getInstance().createTask(
-        source(),
-        UH_TEMP_PATH "version_list.temp",
-        nullptr,
-        [&](Downloader::TaskId, const QString& savedPath, Downloader::ResultStatus stat) {
-            switch (stat) {
-            case Downloader::ResultStatus::ERROR_FAIL_TO_START:
-                error("Checking for updates stalled: Fail to start.");
-            case Downloader::ResultStatus::ERROR_STOPPED:
-                error("Checking for updates stalled: Stopped by user.");
-            case Downloader::ResultStatus::ERROR_UNKNOWN:
-                error("Checking for updates stalled: Unknwon error.");
-                _setOtaStatus(ERROR_NO_CONNECTION);
-                return;
-            case Downloader::ResultStatus::ERROR_FAIL_OPEN_FILE:
-                error("Checking for updates stalled: Fail to open file.");
-            case Downloader::ResultStatus::ERROR_FAIL_STORAGE_INVALID:
-                error("Checking for updates stalled: No enough space(1).");
-                _setOtaStatus(ERROR_NO_ENOUGH_MEMORY);
-                return;
-            case Downloader::ResultStatus::SUCCEED:
-                break;
-            }
-            QFile file(savedPath);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                error("Checking for updates stalled: No network connection");
-                _setOtaStatus(ERROR_NO_CONNECTION);
-                return;
-            }
-            if (file.size() > 1024 * 1024) {
-                _setOtaStatus(ERROR_NO_CONNECTION);
-                return;
-            }
-            auto result = file.readAll().toStdString();
-            try {
-                auto j = json::parse(result);
-                if (j["status"] != 200) {
-                    throw std::runtime_error("status != 200");
-                }
-                if (!j["versions"].is_array()) throw std::runtime_error("versions must be an array");
-                json versions = json::array();
-                for (const auto& entry : j["versions"]) {
-#if PL_BUILD_YDP03X
-                    if (entry.value("platform", j.value("platform", std::string())) != "YDP03X") continue;
-#endif
-                    if (!entry.contains("version") || !entry["version"].is_array() || entry["version"].size() != 3)
-                        throw std::runtime_error("invalid version");
-                    for (const auto& number : entry["version"])
-                        if (!number.is_number_unsigned()) throw std::runtime_error("invalid version number");
-                    versions.push_back(entry);
-                }
-                if (versions.empty()) throw std::runtime_error("no matching platform releases");
-                // matchSelfVersion -> needGoNextVersion? -> latestDirectly / nextVersion
-                bool selfVersionDetected = false;
-                auto topVer              = mSelfVersion;
-                for (auto i : versions) {
-                    auto that = Version{i["version"][0], i["version"][1], i["version"][2]};
-                    if (that > topVer) {
-                        topVer = that;
-                    } else if (that == mSelfVersion) {
-                        selfVersionDetected = true;
-                        if (i.find("next") != i.end()) {
-                            topVer = Version{i["next"][0], i["next"][1], i["next"][2]};
-                            break;
-                        }
-                    }
-                }
-                if (!selfVersionDetected) {
-                    throw std::runtime_error("Cannot get self version from mod_versions.");
-                }
-                for (auto i : versions) {
-                    auto that = Version{i["version"][0], i["version"][1], i["version"][2]};
-                    if (that == topVer) {
-                        mLatestObject = i;
-                        break;
-                    }
-                }
-                _setLatestVersion(topVer.toString());
-                if (topVer > mSelfVersion) {
-                    const QString md5 = QString::fromStdString(mLatestObject.at("md5").get<std::string>());
-                    if (!QRegularExpression(QStringLiteral("^[0-9a-fA-F]{32}$")).match(md5).hasMatch())
-                        throw std::runtime_error("invalid package checksum");
-                    const QUrl download(QString::fromStdString(mLatestObject.at("download").get<std::string>()));
-                    if (!download.isValid() || download.host().isEmpty()
-                        || (download.scheme() != "https" && download.scheme() != "http"))
-                        throw std::runtime_error("invalid download URL");
-                    auto   avail = QStorageInfo(UH_TEMP_PATH).bytesAvailable();
-                    qint64 bytes = mLatestObject["size"];
-                    if (bytes <= 0) throw std::runtime_error("invalid package size");
-                    if (avail == -1 || avail < bytes) {
-                        error("Checking for updates stalled: No enough space(2).");
-                        _setOtaStatus(ERROR_NO_ENOUGH_MEMORY);
-                        return;
-                    }
-                    _setUpdateNote(QString::fromStdString(mLatestObject["note"]));
-                    _setUpdatePackSize((double)bytes / 1024.0 / 1024.0);
-                    info("New version({}) founded!", topVer.toString().toStdString());
-                    _setOtaStatus(HAS_NEW_VERSION);
-                } else {
-                    info("Already the latest version.");
-                    _setOtaStatus(LATEST_VERSION);
-                }
-            } catch (const std::exception& e) {
-                error("An error occurred while parsing the version information.");
-                error(e.what());
-                _setOtaStatus(ERROR_NO_CONNECTION);
-            }
+    ++mRequestSeq;
+    mCheckCancelled = false;
+    mDownloading    = false;
+    mBusy           = true;
+    mPreferredProxy.clear();
+    mCandidates = _sources(QStringLiteral(UH_MAIN_URL));
+    if (!manifestUrl().isEmpty()) mCandidates.prepend(manifestUrl());
+    mCandidates.removeDuplicates();
+    _setOtaStatus(CHECKING);
+    _requestNext();
+}
+
+bool Updater::_parseManifest(const QByteArray& data) {
+    try {
+        QJsonParseError parseError;
+        const auto document = QJsonDocument::fromJson(data, &parseError);
+        const auto manifest = document.object();
+        if (parseError.error != QJsonParseError::NoError || manifest.value("status").toInt() != 200)
+            throw std::runtime_error("Invalid manifest");
+        const auto releases = manifest.value("versions").toArray();
+        if (releases.isEmpty()) throw std::runtime_error("Empty version list");
+        for (const auto& value : releases) {
+            const auto entry = value.toObject();
+            if (updates::versionString(entry.value("version")).isEmpty()
+                || (entry.contains("next") && updates::versionString(entry.value("next")).isEmpty())
+                || updates::buildNumber(entry) < 0)
+                throw std::runtime_error("Invalid release version or build");
+            const double size = entry.value("size").toDouble(-1);
+            if (size <= 0 || size > 256 * 1024 * 1024 || std::floor(size) != size || !entry.value("note").isString()
+                || !validSource(entry.value("download").toString())
+                || !QRegularExpression("^[0-9a-fA-F]{32}$").match(entry.value("md5").toString()).hasMatch())
+                throw std::runtime_error("Invalid update metadata");
         }
-    );
+        const auto target = updates::selectTarget(releases, mSelfVersion.toString(), UPDATE_BUILD);
+        if (target.isEmpty()) throw std::runtime_error("Missing target release");
+        mLatestObject = json::parse(QJsonDocument(target).toJson(QJsonDocument::Compact).toStdString());
+        _setLatestVersion(updates::versionString(target.value("version")));
+        if (updates::newer(target, mSelfVersion.toString(), UPDATE_BUILD)) {
+            const auto avail = QStorageInfo(UH_TEMP_PATH).bytesAvailable();
+            const qint64 bytes = qint64(target.value("size").toDouble());
+            if (avail == -1 || avail < bytes) {
+                error("Checking for updates stalled: No enough space(2).");
+                _setOtaStatus(ERROR_NO_ENOUGH_MEMORY);
+                return true;
+            }
+            _setUpdateNote(target.value("note").toString());
+            _setUpdatePackSize(double(bytes) / 1024.0 / 1024.0);
+            info("New release({}, build {}) found!", mInfo.mLatestStr.toStdString(), updates::buildNumber(target));
+            _setOtaStatus(HAS_NEW_VERSION);
+        } else {
+            info("Already the latest release.");
+            _setOtaStatus(LATEST_VERSION);
+        }
+    } catch (const std::exception& e) {
+        error("An error occurred while parsing the version information.");
+        error(e.what());
+        return false;
+    }
+    return true;
 }
 
 Updater::UpdateInfo& Updater::getInfo() { return mInfo; }
 
-void Updater::download() {
-    if (!canDownload()) return;
-    _setOtaStatus(DOWNLOADING);
-    Downloader::getInstance().createTask(
-        QString::fromStdString(mLatestObject["download"]),
-        UH_TEMP_PATH "download.temp",
-        [&](Downloader::TaskId, int prog) { _setDownloadProgress(prog); },
-        [&](Downloader::TaskId, const QString& savedPath, Downloader::ResultStatus stat) {
-            if (stat == Downloader::ResultStatus::SUCCEED) {
-                _setOtaStatus(DOWNLOAD_FINISHED);
+void Updater::download() { UpdateCenter::getInstance().downloadComponent("core"); }
+
+namespace {
+const QStringList& otaProxies() {
+    static const QStringList proxies =
+        {"https://gh-proxy.com/", "https://ghproxy.net/", "https://gh-proxy.org/", "https://githubproxy.cc/"};
+    return proxies;
+}
+bool validSource(const QString& text) {
+    const QUrl url(text, QUrl::StrictMode);
+    return text.size() <= 2048 && url.isValid() && url.scheme() == "https" && !url.host().isEmpty()
+        && url.userInfo().isEmpty() && !url.hasFragment();
+}
+} // namespace
+
+QString Updater::manifestUrl() const {
+    return QString::fromStdString(Config::getInstance().read("updater").value("manifest_url", ""));
+}
+
+QString Updater::githubProxy() const {
+    return QString::fromStdString(Config::getInstance().read("updater").value("github_proxy", ""));
+}
+
+bool Updater::saveSources(QString manifest, QString proxy) {
+    if (mBusy || UpdateCenter::getInstance().busy()) return false;
+    manifest = manifest.trimmed();
+    proxy    = proxy.trimmed();
+    if ((!manifest.isEmpty() && !validSource(manifest))
+        || (!proxy.isEmpty() && (!validSource(proxy) || QUrl(proxy).hasQuery())))
+        return false;
+    if (!proxy.isEmpty() && !proxy.endsWith('/')) proxy += '/';
+    const bool sourceChanged = manifest != manifestUrl();
+    auto       config        = Config::getInstance().read("updater");
+    config["manifest_url"]   = manifest.toStdString();
+    config["github_proxy"]   = proxy.toStdString();
+    if (!Config::getInstance().write("updater", std::move(config))) return false;
+    mPreferredProxy.clear();
+    if (sourceChanged) {
+        mCachedManifest.clear();
+        mCacheTime.clear();
+        mCacheFetchedAt = {};
+        mCacheAttempted = false;
+        mLatestObject   = json();
+    }
+    mCheckCancelled  = false;
+    mSourceConnected = false;
+    mSourceStatus.clear();
+    emit settingsChanged();
+    emit sourceStatusChanged();
+    return true;
+}
+
+QStringList Updater::_sources(const QString& original) const {
+    QString       github = original;
+    const QString cdn    = "https://cdn.jsdelivr.net/gh/";
+    if (original.startsWith(cdn)) {
+        const auto path  = original.mid(cdn.size());
+        const int  at    = path.indexOf('@');
+        const int  slash = path.indexOf('/', at);
+        if (at > 0 && slash > at)
+            github = "https://raw.githubusercontent.com/" + path.left(at) + "/" + path.mid(at + 1, slash - at - 1)
+                   + path.mid(slash);
+    }
+    QStringList result;
+    const QUrl  url(github);
+    if (url.host() == "raw.githubusercontent.com" || url.host() == "github.com") {
+        QStringList proxies = otaProxies();
+        if (!githubProxy().isEmpty()) proxies.prepend(githubProxy());
+        if (!mPreferredProxy.isEmpty()) proxies.prepend(mPreferredProxy);
+        for (const auto& proxy : proxies) result.append(proxy + github);
+        result.append(github);
+    }
+    result.append(original);
+    result.removeDuplicates();
+    return result;
+}
+
+void Updater::_finishRequest(UpdateStatus status) {
+    mBusy = false;
+    _setOtaStatus(status);
+    emit sourceStatusChanged();
+}
+
+void Updater::_requestNext() {
+    if (!mBusy) return;
+    const auto sequence = mRequestSeq;
+    mSourceConnected    = false;
+    if (mCandidates.isEmpty()) {
+        mSourceStatus       = "所有更新源均失败，请检查网络或设置自定义源";
+        const bool restored = !mDownloading && _restoreManifest();
+        _finishRequest(restored ? mInfo.mOtaStatus : (mDownloading ? DOWNLOAD_FAILED : ERROR_NO_CONNECTION));
+        return;
+    }
+    const QString address = mCandidates.takeFirst();
+    mSourceStatus         = QString("正在%1：%2（剩余 %3）")
+                                .arg(mDownloading ? "下载" : "检查", QUrl(address).host())
+                                .arg(mCandidates.size());
+    emit sourceStatusChanged();
+    info("OTA trying host {}", QUrl(address).host().toStdString());
+    // Construct the network backend only after QCoreApplication exists.
+    auto*           manager = new QNetworkAccessManager(this);
+    QNetworkRequest request{QUrl(address)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    auto* reply = manager->get(request);
+    mReply      = reply;
+    reply->setReadBufferSize(64 * 1024);
+    auto* idle = new QTimer(reply);
+    idle->setSingleShot(true);
+    idle->setInterval(15000);
+    connect(idle, &QTimer::timeout, reply, &QNetworkReply::abort);
+    idle->start();
+    QTimer::singleShot(mDownloading ? 600000 : 20000, reply, &QNetworkReply::abort);
+    auto file = std::make_shared<QFile>(mDownloading ? UH_TEMP_PATH "download.temp" : UH_TEMP_PATH "version_list.temp");
+    const qint64 limit      = mDownloading ? mLatestObject["size"].get<qint64>() : 1024 * 1024;
+    auto         localError = std::make_shared<bool>(!file->open(QIODevice::WriteOnly | QIODevice::Truncate));
+    auto         consume    = [reply, file, limit, localError, idle]() {
+        const auto bytes = reply->readAll();
+        if (!bytes.isEmpty()) idle->start();
+        if (file->size() + bytes.size() > limit) {
+            reply->abort();
+            return;
+        }
+        if (*localError || file->write(bytes) != bytes.size()) {
+            *localError = true;
+            reply->abort();
+        }
+    };
+    connect(reply, &QNetworkReply::readyRead, this, consume);
+    connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
+        if (mDownloading && total > 0) _setDownloadProgress(int(received * 100 / total));
+    });
+    connect(
+        reply,
+        &QNetworkReply::finished,
+        this,
+        [this, reply, manager, file, localError, consume, address, limit, sequence]() {
+            if (sequence != mRequestSeq || !mBusy) return;
+            mReply.clear();
+            consume();
+            const bool flushed = file->flush();
+            if (!flushed) *localError = true;
+            const qint64 size = file->size();
+            file->close();
+            bool ok = !*localError && flushed && reply->error() == QNetworkReply::NoError
+                   && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200;
+            reply->deleteLater();
+            manager->deleteLater();
+            if (ok && mDownloading) {
+                QFile              input(file->fileName());
+                QCryptographicHash hash(QCryptographicHash::Md5);
+                ok = size == limit && input.open(QIODevice::ReadOnly) && hash.addData(&input)
+                  && hash.result().toHex() == QByteArray::fromStdString(mLatestObject["md5"]).toLower();
+            } else if (ok) {
+                QFile      input(file->fileName());
+                const auto data = input.open(QIODevice::ReadOnly) ? input.readAll() : QByteArray();
+                ok              = _parseManifest(data);
+                if (ok) _saveManifestCache(data);
+            }
+            if (ok) {
+                for (const auto& proxy : otaProxies())
+                    if (address.startsWith(proxy)) mPreferredProxy = proxy;
+                mSourceConnected = true;
+                mSourceStatus    = QUrl(address).host();
+                _finishRequest(mDownloading ? DOWNLOAD_FINISHED : mInfo.mOtaStatus);
+            } else if (*localError && size <= limit) {
+                mSourceStatus = "无法写入更新文件，请检查可用空间";
+                _finishRequest(ERROR_NO_ENOUGH_MEMORY);
             } else {
-                _setOtaStatus(DOWNLOAD_FAILED);
+                _setDownloadProgress(0);
+                QTimer::singleShot(0, this, [this, sequence]() {
+                    if (sequence == mRequestSeq && mBusy) _requestNext();
+                });
             }
         }
     );
+    if (*localError) reply->abort();
 }
 
-void Updater::install() {
-    if (!canInstall()) return;
-    _setOtaStatus(MD5_CHECKING);
-    if (_calcFileMd5(UH_TEMP_PATH "download.temp")
-        != QString::fromStdString(mLatestObject["md5"]).toLower().toStdString()) {
-        _setOtaStatus(ERROR_MD5_CHECK);
-    } else {
-        bool valid = _unzip(UH_TEMP_PATH "download.temp", UH_TEMP_PATH) && QFile(UH_TEMP_PATH "_do_update.sh").exists();
-#if PL_BUILD_YDP03X
-        valid = valid && isThirdGenerationLibrary(UH_TEMP_PATH "libPenMods.so")
-             && isThirdGenerationLibrary(UH_TEMP_PATH "libPenModsResources.so");
-#endif
-        if (!valid) {
-            _setOtaStatus(ERROR_MD5_CHECK);
-        } else {
-            _setOtaStatus(MD5_CHECK_SUCCESSFULLY);
-            _setOtaStatus(INSTALLING);
-            exec(QString("chmod +x \"%1\"").arg(UH_TEMP_PATH "_do_update.sh"));
-            exec(QString("cd \"%1\" && bash _do_update.sh").arg(UH_TEMP_PATH));
-            _setInstallProgress(100);
-            if (QFile(UH_TEMP_PATH "INSTALL_SUCCESSFULLY").exists()) {
-                _setOtaStatus(INSTALL_SUCCESSFULLY);
-            } else {
-                _setOtaStatus(INSTALL_FAILED);
-            }
-        }
-    }
-}
+void Updater::install() { UpdateCenter::getInstance().restartNow(); }
 
 void Updater::onUiCompleted() {
+
     _cleanupTemp();
 
     _setCurrentVersion(mSelfVersion.toString());
 }
 
-std::string Updater::_calcFileMd5(const QString& path) {
-    QFile              file(path);
-    QCryptographicHash hash(QCryptographicHash::Md5);
-    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file)) return {};
-    return hash.result().toHex().toStdString();
-}
-
-bool Updater::_unzip(QString zipPath, QString toWhere) {
-    QFile::remove(toWhere + "_do_update.sh");
-    QFile::remove(toWhere + "INSTALL_SUCCESSFULLY");
-    QStringList arguments{"-q", "-o", zipPath};
-#if PL_BUILD_YDP03X
-    arguments << "_do_update.sh" << "libPenMods.so" << "libPenModsResources.so";
-#endif
-    arguments << "-d" << toWhere;
-    return QProcess::execute("unzip", arguments) == 0;
-}
-
 void Updater::_cleanupTemp() {
-    QDir(UH_TEMP_PATH).removeRecursively();
     QDir(UH_TEMP_PATH).mkpath(".");
+    QFile::remove(QStringLiteral(UH_TEMP_PATH "version_list.temp"));
 }
 
 void Updater::_setCurrentVersion(QString verstr) {
     mInfo.mCurrentStr = std::move(verstr);
-    emit stateChanged();
     PEN_CALL(void*, "_ZN14YUpdateManager23onCurrentVersionChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setLatestVersion(QString latest) {
     mInfo.mLatestStr = std::move(latest);
-    emit stateChanged();
     PEN_CALL(void*, "_ZN14YUpdateManager22onTargetVersionChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setUpdateNote(QString note) {
     mInfo.mUpdateNote = std::move(note);
-    emit stateChanged();
     PEN_CALL(void*, "_ZN14YUpdateManager19onUpdateNoteChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setUpdatePackSize(double size) {
-    mInfo.mPackageSize = size;
-#if PL_BUILD_YDP02X
+    mInfo.mPackageSize                                                         = size;
     *(double*)(*((uint64*)YPointer<YUpdateManager>::getInstance() + 2) + 64LL) = dec(size, 1);
-#endif
-    emit stateChanged();
     PEN_CALL(void*, "_ZN14YUpdateManager20updateImgSizeChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setOtaStatus(UpdateStatus stat) {
     mInfo.mOtaStatus = stat;
-    emit stateChanged();
     PEN_CALL(void*, "_ZN14YUpdateManager18onOtaStatusChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setDownloadProgress(int prog) {
-    mInfo.mDownloadProgress = prog;
-    emit stateChanged();
+    mInfo.mDownloadProgress = qBound(0, prog, 100);
+    // The native getters are adjacent 12-byte functions; inline hooks would overlap.
+    auto* state = *reinterpret_cast<char**>(reinterpret_cast<char*>(YPointer<YUpdateManager>::getInstance()) + 16);
+#if PL_BUILD_YDP03X
+    constexpr int offset = 112;
+#else
+    constexpr int offset = 104;
+#endif
+    *reinterpret_cast<int*>(state + offset) = static_cast<int>(mInfo.mDownloadProgress);
+    PEN_CALL(void*, "_ZN14YUpdateManager25onDownloadProgressChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 void Updater::_setInstallProgress(int prog) {
     mInfo.mInstallProgress = prog;
-    emit stateChanged();
+    auto* state = *reinterpret_cast<char**>(reinterpret_cast<char*>(YPointer<YUpdateManager>::getInstance()) + 16);
+#if PL_BUILD_YDP03X
+    constexpr int offset = 108;
+#else
+    constexpr int offset = 100;
+#endif
+    *reinterpret_cast<int*>(state + offset) = prog;
+    PEN_CALL(void*, "_ZN14YUpdateManager24onInstallProgressChangedEv", void*)(YPointer<YUpdateManager>::getInstance());
 }
 
 } // namespace mod
@@ -414,21 +467,6 @@ PEN_HOOK(UpdateStatus, _ZN14YUpdateManager9otaStatusEv, uint64) {
 PEN_HOOK(QString, _ZN14YUpdateManager10updateNoteEv, uint64 self, void* a2, void* a3) {
     return mod::Updater::getInstance().getInfo().mUpdateNote;
 }
-
-#if PL_BUILD_YDP03X
-// YDP03X-only getters (the setting page reads these to show download/install state).
-PEN_HOOK(double, _ZN14YUpdateManager13updateImgSizeEv, void* self) {
-    return mod::Updater::getInstance().getInfo().mPackageSize;
-}
-
-PEN_HOOK(uint32, _ZN14YUpdateManager16downloadProgressEv, void* self) {
-    return mod::Updater::getInstance().getInfo().mDownloadProgress;
-}
-
-PEN_HOOK(uint32, _ZN14YUpdateManager15installProgressEv, void* self) {
-    return mod::Updater::getInstance().getInfo().mInstallProgress;
-}
-#endif
 
 // Disabled Functions;
 

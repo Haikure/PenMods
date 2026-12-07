@@ -18,14 +18,14 @@
 
 namespace mod {
 
-class ScreenManager : public QObject, public Singleton<ScreenManager> {
+class ScreenManager : public QObject, public Singleton<ScreenManager>, private Logger {
     Q_OBJECT
 
     Q_PROPERTY(QString autoSleepDuration READ getAutoSleepDurationStr WRITE setAutoSleepDurationStr NOTIFY
                    autoSleepDurationChanged);
     Q_PROPERTY(QString autoShutdownDuration READ getAutoShutdownDurationStr WRITE setAutoShutdownDurationStr NOTIFY
                    autoShutdownDurationChanged);
-    Q_PROPERTY(bool intelSleep READ getIntelSleep WRITE setIntelSleep NOTIFY intelSleepChanged);
+    Q_PROPERTY(int intelSleep READ getIntelSleep WRITE setIntelSleep NOTIFY intelSleepChanged);
     Q_PROPERTY(bool intelSleepAudioLock READ getIntelSleepAudioLock WRITE setIntelSleepAudioLock NOTIFY
                    intelSleepAudioLockChanged);
 
@@ -66,7 +66,7 @@ public:
     void onAudioDaemonStateChanged();
     void setSystemBase(YSystemBase* systemBase);
     void resetInactivityTimer();
-    void requestPowerOff(bool scheduled = false);
+    void requestPowerOff();
 
     // Screen state transitions are treated as user activity as well: the tap that
     // wakes the pen is consumed by the input daemon and may never reach Qt, so a
@@ -86,26 +86,32 @@ signals:
 private:
     friend Singleton<ScreenManager>;
     explicit ScreenManager();
+    void onInactivityTimeout();
 
     std::string mClassName = "screen";
+
+    // mResumePending：灭屏期间被推迟的 start_auto_screen_off（灭屏时调用会把屏幕点亮），
+    // 等 onScreenOn 补做；mScreenOn 只用于这个判断。
+    bool mScreenOn{true};
+    bool mResumePending{false};
+    uint64      mScreenStateSeq{0}; // Invalidates queued wake completion after another transition.
     json        mCfg;
 
-    int    mAutoSleepDuration;
-    int    mAutoShutdownDuration{0};
+    int  mAutoSleepDuration;
+    int  mAutoShutdownDuration{0};
     QTimer mInactivityTimer;
-    bool   mIntelSleep;
-    bool   mIntelSleepAudioLock;
-    bool   mAudioLockActive = false;
+    bool mIntelSleep;
+    bool mIntelSleepAudioLock;
+    bool mAudioLockActive = false;
 
     YSystemBase* mSystemBase = nullptr;
 
     bool mEventFilterInstalled = false;
 
     // Tmp saving;
-    bool      mLrcShowing          = false;
-    bool      mInPlayerPage        = false;
-    bool      mWordbookCardShowing = false;
-    PlayState mPlayState           = PlayState::STOPPED;
+    bool      mLrcShowing   = false;
+    bool      mInPlayerPage = false;
+    PlayState mPlayState    = PlayState::STOPPED;
 };
 
 } // namespace mod

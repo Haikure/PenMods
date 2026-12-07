@@ -10,6 +10,9 @@
 
 #include "Version.h"
 
+#include <QDateTime>
+#include <QNetworkReply>
+#include <QPointer>
 #include <nlohmann/json.hpp>
 
 #include "base/YEnum.h"
@@ -31,32 +34,23 @@ struct Version {
 
 class Updater : public QObject, public Singleton<Updater>, private Logger {
     Q_OBJECT
-
-    Q_PROPERTY(QString source READ source WRITE setSource NOTIFY stateChanged)
-    Q_PROPERTY(QString currentVersion READ currentVersion NOTIFY stateChanged)
-    Q_PROPERTY(QString targetVersion READ targetVersion NOTIFY stateChanged)
-    Q_PROPERTY(QString note READ note NOTIFY stateChanged)
-    Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
-    Q_PROPERTY(int progress READ progress NOTIFY stateChanged)
-    Q_PROPERTY(bool busy READ busy NOTIFY stateChanged)
-    Q_PROPERTY(bool canDownload READ canDownload NOTIFY stateChanged)
-    Q_PROPERTY(bool canInstall READ canInstall NOTIFY stateChanged)
+    Q_PROPERTY(QString manifestUrl READ manifestUrl NOTIFY settingsChanged)
+    Q_PROPERTY(QString githubProxy READ githubProxy NOTIFY settingsChanged)
+    Q_PROPERTY(QString sourceStatus READ sourceStatus NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool sourceConnected READ sourceConnected NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool checking READ checking NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool downloadFailed READ downloadFailed NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool hasManifest READ hasManifest NOTIFY sourceStatusChanged)
+    Q_PROPERTY(bool checkCancelled READ checkCancelled NOTIFY sourceStatusChanged)
+    Q_PROPERTY(QString cacheTimeText READ cacheTimeText NOTIFY sourceStatusChanged)
 
     struct UpdateInfo;
 
 public:
-    QString source() const;
-    void    setSource(const QString& value);
-    QString currentVersion() const { return mInfo.mCurrentStr; }
-    QString targetVersion() const { return mInfo.mLatestStr; }
-    QString note() const { return mInfo.mUpdateNote; }
-    QString statusText() const;
-    int     progress() const { return mInfo.mDownloadProgress; }
-    bool    busy() const;
-    bool    canDownload() const { return mInfo.mOtaStatus == HAS_NEW_VERSION; }
-    bool    canInstall() const { return mInfo.mOtaStatus == DOWNLOAD_FINISHED; }
-
     Q_INVOKABLE void check();
+    Q_INVOKABLE void ensureChecked();
+    Q_INVOKABLE void cancelCheck();
 
     Q_INVOKABLE void download();
 
@@ -66,18 +60,58 @@ public:
 
     UpdateInfo& getInfo();
 
+    QString          manifestUrl() const;
+    QString          githubProxy() const;
+    QString          sourceStatus() const { return mSourceStatus; }
+    bool             sourceConnected() const { return mSourceConnected; }
+    bool             busy() const { return mBusy; }
+    bool             checking() const { return mBusy && !mDownloading; }
+    bool             downloadFailed() const { return mInfo.mOtaStatus == DOWNLOAD_FAILED; }
+    bool             hasManifest() const { return !mCachedManifest.isEmpty(); }
+    bool             checkCancelled() const { return mCheckCancelled; }
+    QString          cacheTimeText() const { return mCacheTime; }
+    Q_INVOKABLE bool saveSources(QString manifest, QString proxy);
+    QStringList      sourcesFor(const QString& original) const { return _sources(original); }
+    QByteArray       cachedManifest() const { return mCachedManifest; }
+    QDateTime        manifestFetchedAt() const { return mCacheFetchedAt; }
+    json             targetPackage() const { return mLatestObject; }
+
 signals:
-    void stateChanged();
+    void manifestReady(QByteArray data);
+    void settingsChanged();
+    void sourceStatusChanged();
 
 private:
+    QByteArray              mCachedManifest;
+    QString                 mCacheTime;
+    QDateTime               mCacheFetchedAt;
+    bool                    mCacheAttempted = false;
+    bool                    mCheckCancelled = false;
+    quint64                 mRequestSeq     = 0;
+    QPointer<QNetworkReply> mReply;
+    QString                 _cachePath() const;
+    bool                    _loadManifestCache();
+    void                    _saveManifestCache(const QByteArray& data);
+    bool                    _restoreManifest();
+
+    QStringList mCandidates;
+    QString     mSourceStatus;
+    QString     mPreferredProxy;
+    bool        mSourceConnected = false;
+    bool        mBusy            = false;
+    bool        mDownloading     = false;
+    void        _requestNext();
+    bool        _parseManifest(const QByteArray& data);
+    QStringList _sources(const QString& original) const;
+    void        _finishRequest(UpdateStatus status);
+
     friend Singleton<Updater>;
     explicit Updater();
 
     std::string mClassName = "updater";
 
     // latest.
-    json    mLatestObject;
-    QString mSource;
+    json mLatestObject;
 
     const Version mSelfVersion = {VERSION_MAJOR, VERSION_MINOR, VERSION_ALTER};
 
@@ -90,10 +124,6 @@ private:
         uint32       mDownloadProgress = 0;
         uint32       mInstallProgress  = 0;
     } mInfo;
-
-    std::string _calcFileMd5(const QString&);
-
-    bool _unzip(QString, QString);
 
     void _cleanupTemp();
 

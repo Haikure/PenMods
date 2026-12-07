@@ -8,25 +8,29 @@
 #include "system/input/InputDaemon.h"
 #include "system/sound/AudioDaemon.h"
 
-#include "filemanager/player/MusicPlayer.h"
+#include "system/battery/BatteryInfo.h"
 
 #include "base/YEnum.h"
 
 #include "common/Event.h"
+#include "tweaker/ReadingLoop.h"
 
 #include <QCoreApplication>
 #include <QDebug>
+#include <QFile>
 #include <QMouseEvent>
+#include <QProcess>
 #include <QQmlContext>
+#include <QTimer>
 
 namespace mod {
 
-ScreenManager::ScreenManager() {
+ScreenManager::ScreenManager() : Logger("ScreenManager") {
 
     mCfg = Config::getInstance().read(mClassName);
 
     mAutoSleepDuration    = mCfg["sleep_duration"];
-    mAutoShutdownDuration = mCfg.value("shutdown_duration", 0);
+    mAutoShutdownDuration  = mCfg.value("shutdown_duration", 0);
     mIntelSleep           = mCfg["intel_sleep"];
     mIntelSleepAudioLock  = mCfg["intel_sleep_audio_lock"];
 
@@ -42,15 +46,20 @@ ScreenManager::ScreenManager() {
                 qInfo() << "screenManager: installed global input event filter";
             }
         }
+    });
+
+    connect(&Event::getInstance(), &Event::currentPageIndexChanged, this, [this](int) {
+        resetInactivityTimer();
+    });
+    connect(&Event::getInstance(), &Event::ocrStarted, this, [this]() {
         resetInactivityTimer();
     });
 
-    connect(&Event::getInstance(), &Event::currentPageIndexChanged, this, [this](int) { resetInactivityTimer(); });
-    connect(&Event::getInstance(), &Event::ocrStarted, this, [this]() { resetInactivityTimer(); });
-
     connect(&AudioDaemon::getInstance(), &AudioDaemon::stateChanged, this, &ScreenManager::onAudioDaemonStateChanged);
+    connect(&ReadingLoop::getInstance(), &ReadingLoop::activeChanged, this, &ScreenManager::onAudioDaemonStateChanged);
     mInactivityTimer.setSingleShot(true);
-    connect(&mInactivityTimer, &QTimer::timeout, this, [this] { requestPowerOff(); });
+    connect(&mInactivityTimer, &QTimer::timeout, this, &ScreenManager::onInactivityTimeout);
+    if (mAutoShutdownDuration > 0) mInactivityTimer.start(mAutoShutdownDuration * 1000);
 }
 
 void ScreenManager::onPlayStateChanged(PlayState state) {
@@ -71,13 +80,14 @@ void ScreenManager::onInPlayerPageChanged(bool in) {
 // Dynamic Actions
 void ScreenManager::reportAction(const QString& action) {
     resetInactivityTimer();
+    if (!getIntelSleep()) {
+        return;
+    }
     switch (H(action.toLocal8Bit().data())) {
     case H("wordbook_cardview_enter"):
-        mWordbookCardShowing = true;
-        rtSetAutoScreenOff(true);
+        rtSetAutoScreenOff(false);
         break;
     case H("wordbook_cardview_quit"):
-        mWordbookCardShowing = false;
         rtSetAutoScreenOff(true);
         break;
     case H("musicplayer_lrc_show"):
@@ -97,13 +107,10 @@ QString ScreenManager::getAutoShutdownDurationStr() const {
 void ScreenManager::setAutoShutdownDurationStr(const QString& str) {
     int duration = 0;
     if (str != "关闭") {
-        bool      ok      = false;
-        const int minutes = str.left(str.indexOf("分钟")).toInt(&ok);
-        if (!ok || minutes < 1 || minutes > 1440) return;
-        duration = minutes * 60;
+        duration = str.left(str.indexOf("分钟")).toInt() * 60;
     }
     if (duration == mAutoShutdownDuration) return;
-    mAutoShutdownDuration     = duration;
+    mAutoShutdownDuration = duration;
     mCfg["shutdown_duration"] = duration;
     WRITE_CFG;
     resetInactivityTimer();
@@ -147,36 +154,96 @@ bool ScreenManager::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void ScreenManager::onScreenOn() {
-    qInfo() << "screen on: reset inactivity shutdown timer";
+    const bool wasScreenOn = mScreenOn;
+    mScreenOn              = true;
+    InputDaemon::getInstance().onScreenStateChanged(true);
+    if (!wasScreenOn) {
+        const auto sequence = ++mScreenStateSeq;
+        // Power-key wake bypasses [Idle] reset. Finish the vendor off/on pair
+        // after onScreenOn returns, otherwise its screen_off press can leave
+        // the host's radio power-saving timer armed. Never wake a dark screen.
+        QTimer::singleShot(0, this, [this, sequence]() {
+            if (!mScreenOn || sequence != mScreenStateSeq || !QFile::exists("/tmp/screen_status")) {
+                return;
+            }
+            auto* process = new QProcess(this);
+            connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
+                warn("补齐厂商屏幕唤醒失败：{}", process->errorString().toStdString());
+                process->deleteLater();
+            });
+            connect(
+                process,
+                QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this,
+                [this, process](int code, QProcess::ExitStatus status) {
+                    if (code != 0 || status != QProcess::NormalExit) {
+                        warn("补齐厂商屏幕唤醒失败：exit={}", code);
+                    }
+                    process->deleteLater();
+                }
+            );
+            process->start("screen_onoff", {"on"});
+        });
+    }
+    info(
+        "screen on：charging={} external_power={}（重置关机计时；audio_lock={}）",
+        BatteryInfo::getInstance().isCharging(),
+        BatteryInfo::getInstance().isOnExternalPower(),
+        mAudioLockActive
+    );
+    if (mResumePending) {
+        // 补做 rtSetAutoScreenOff 延迟的那次 resume。厂商 onScreenOn 还在执行时不能立刻
+        // 发 SIGUSR2：daemon 退出 freeze 会处理积压的输入事件并执行 [Idle] reset
+        // （screen_onoff on），正是过渡期“误调会点亮屏幕的函数”的窗口。推迟到本轮
+        // 事件循环之后再补做。
+        info("屏幕已亮，推迟到事件循环末尾补做 start_auto_screen_off");
+        QTimer::singleShot(0, this, [this]() {
+            if (!mResumePending || !mScreenOn) {
+                return;
+            }
+            mResumePending = false;
+            info("补做延迟的 start_auto_screen_off");
+            InputDaemon::getInstance().resume("deferred-screen-on");
+        });
+    }
     resetInactivityTimer();
 }
 
 void ScreenManager::onScreenOff() {
-    qInfo() << "screen off: reset inactivity shutdown timer";
+    ++mScreenStateSeq;
+    mScreenOn = false;
+    InputDaemon::getInstance().onScreenStateChanged(false);
+    info(
+        "screen off：charging={} external_power={}（重置关机计时）",
+        BatteryInfo::getInstance().isCharging(),
+        BatteryInfo::getInstance().isOnExternalPower()
+    );
     resetInactivityTimer();
 }
 
 void ScreenManager::resetInactivityTimer() {
-    if (mEventFilterInstalled && mAutoShutdownDuration > 0) mInactivityTimer.start(mAutoShutdownDuration * 1000);
+    if (mAutoShutdownDuration > 0) mInactivityTimer.start(mAutoShutdownDuration * 1000);
     else mInactivityTimer.stop();
 }
 
-void ScreenManager::requestPowerOff(bool scheduled) {
-    // The audio lock keeps the whole device awake while something is playing,
-    // so a pending auto-shutdown must not cut the audio output either.
-    if (mAudioLockActive && !scheduled) {
+void ScreenManager::onInactivityTimeout() {
+    // Only inactivity shutdown is deferred by playback. A music sleep timer is
+    // an explicit request to stop listening and must still be able to power off.
+    if (mAudioLockActive) {
         qInfo() << "inactivity shutdown timer expired but audio lock is active; deferring";
         resetInactivityTimer();
         return;
     }
-    qInfo() << "inactivity shutdown timer expired";
+    requestPowerOff();
+}
+
+void ScreenManager::requestPowerOff() {
     if (mSystemBase == nullptr) {
         qWarning() << "cannot power off: YSystemBase is not captured";
         return;
     }
     qInfo() << "calling YSystemBase::powerOff()";
-    auto powerOff = PEN_CALL(void, "_ZN11YSystemBase8powerOffEv", void*);
-    if (powerOff) powerOff(mSystemBase);
+    PEN_CALL(void*, "_ZN11YSystemBase8powerOffEv", void*)(mSystemBase);
 }
 
 QString ScreenManager::getAutoSleepDurationStr() const {
@@ -209,14 +276,10 @@ int ScreenManager::getAutoSleepDuration() const { return mAutoSleepDuration; }
 bool ScreenManager::getIntelSleep() const { return mIntelSleep; }
 
 void ScreenManager::setAutoSleepDuration(int val) {
-    if (val < 0 || val > 86400) return;
     if (mAutoSleepDuration != val) {
-        if (!InputDaemon::getInstance().setScreenOff(val)) {
-            showToast("无法保存息屏设置", "#E9900C");
-            return;
-        }
         mAutoSleepDuration     = val;
         mCfg["sleep_duration"] = val;
+        InputDaemon::getInstance().setScreenOff(val);
         WRITE_CFG;
         emit autoSleepDurationChanged();
     }
@@ -228,7 +291,6 @@ void ScreenManager::setIntelSleep(bool val) {
         mCfg["intel_sleep"] = val;
         WRITE_CFG;
         emit intelSleepChanged();
-        rtSetAutoScreenOff(true);
     }
 }
 
@@ -236,7 +298,7 @@ bool ScreenManager::getIntelSleepAudioLock() const { return mIntelSleepAudioLock
 
 void ScreenManager::setIntelSleepAudioLock(bool val) {
     if (mIntelSleepAudioLock != val) {
-        mIntelSleepAudioLock           = val;
+        mIntelSleepAudioLock         = val;
         mCfg["intel_sleep_audio_lock"] = val;
         WRITE_CFG;
         emit intelSleepAudioLockChanged();
@@ -246,40 +308,68 @@ void ScreenManager::setIntelSleepAudioLock(bool val) {
 
 void ScreenManager::onAudioDaemonStateChanged() {
     bool audioActive = AudioDaemon::getInstance().state() == AudioDaemonState::PLAYING;
-    // The same switch guards every idle action that would cut audio output:
-    // screen off (host stop_auto_screen_off) and system suspend (the
-    // system_suspend idle action of input-event-daemon). Suspend powers down
-    // the radio, so Bluetooth playback would not resume after a wake-up.
+    // A reading session owns suspend protection even between utterances. It
+    // does not itself pause screen-off: the user may keep listening in the dark.
     bool shouldLock = mIntelSleepAudioLock && audioActive;
+    InputDaemon::getInstance().setSystemSuspendOverride(shouldLock || ReadingLoop::getInstance().active());
+    if (shouldLock != mAudioLockActive) {
+        info(
+            "audio lock {}：state={} charging={} screen_on={} suspend_override={}",
+            shouldLock ? "armed" : "cleared",
+            static_cast<int>(AudioDaemon::getInstance().state()),
+            BatteryInfo::getInstance().isCharging(),
+            mScreenOn,
+            shouldLock || ReadingLoop::getInstance().active()
+        );
+    }
     if (shouldLock && !mAudioLockActive) {
         mAudioLockActive = true;
-        // setSystemSuspendOverride() rewrites the daemon config and restarts
-        // input-event-daemon. The host pause is delivered with SIGUSR1 to the
-        // running process (plus a /tmp marker), and a freshly started daemon
-        // starts unpaused, so re-apply the screen pause after the restart.
-        InputDaemon::getInstance().setSystemSuspendOverride(true);
+        // InputDaemon coalesces the configuration and pause intent, then applies
+        // both on its serial worker. A restarted daemon receives the latest pause.
         rtSetAutoScreenOff(false);
     } else if (mAudioLockActive && !shouldLock) {
         mAudioLockActive = false;
         rtSetAutoScreenOff(true);
-        InputDaemon::getInstance().setSystemSuspendOverride(false);
     }
 }
 
 void ScreenManager::rtSetAutoScreenOff(bool val) {
-    Q_UNUSED(val);
-    const bool sceneLock =
-        mIntelSleep && (mWordbookCardShowing || (mPlayState == PlayState::PLAYING && mLrcShowing && mInPlayerPage));
-    if (mAudioLockActive || sceneLock) InputDaemon::getInstance().pause();
-    else InputDaemon::getInstance().resume();
+    if (!val) {
+        mResumePending = false;
+        info(
+            "pause auto screen off：screen_on={} charging={} playState={} lrc={} inPlayer={} audioLock={}",
+            mScreenOn,
+            BatteryInfo::getInstance().isCharging(),
+            static_cast<int>(mPlayState),
+            mLrcShowing,
+            mInPlayerPage,
+            mAudioLockActive
+        );
+        InputDaemon::getInstance().pause("rtSetAutoScreenOff(false)");
+        return;
+    }
+    if (!mScreenOn) {
+        // 屏幕灭着时调厂商的 start_auto_screen_off()（SIGUSR2）会让 daemon 处理积压
+        // 输入并执行 [Idle] reset，实测就是“按电源键熄屏后马上又亮”的位置；所以先
+        // 记一笔，等 onScreenOn 再补做。
+        mResumePending = true;
+        info(
+            "屏幕未亮，延迟 start_auto_screen_off（charging={} playState={}）",
+            BatteryInfo::getInstance().isCharging(),
+            static_cast<int>(mPlayState)
+        );
+        return;
+    }
+    mResumePending = false;
+    InputDaemon::getInstance().resume("rtSetAutoScreenOff(true)");
 }
 
 } // namespace mod
 
-// MusicPlayer
-PEN_HOOK(void*, _ZN11YSystemBase16onPowerLongPressEv, void* self) {
-    mod::ScreenManager::getInstance().setSystemBase(reinterpret_cast<YSystemBase*>(self));
-    return origin(self);
+// Capture the power controller at startup, not only after a long power-key press.
+PEN_HOOK(void, _ZN11YSystemBaseC2EP7QObject, YSystemBase* self, QObject* parent) {
+    origin(self, parent);
+    mod::ScreenManager::getInstance().setSystemBase(self);
 }
 
 // Screen state transitions are reliable user-activity signals: waking the pen
@@ -291,33 +381,22 @@ PEN_HOOK(void, _ZN11YSystemBase10onScreenOnEv, void* self) {
 
 PEN_HOOK(void, _ZN11YSystemBase11onScreenOffEv, void* self) {
     mod::ScreenManager::getInstance().onScreenOff();
+    auto& reading = mod::ReadingLoop::getInstance();
+    reading.beginScreenOff();
     origin(self);
+    reading.endScreenOff();
 }
 
-#if PL_BUILD_YDP02X
 PEN_HOOK(uint64, _ZN7YGlobal27isInPlayerCenterPageChangedEv, uint64 self, uint64 a2, uint64 a3, uint64 a4, uint64 a5) {
     bool isInPage = PEN_CALL(bool, "_ZNK7YGlobal20isInPlayerCenterPageEv", uint64)(self);
-    mod::ScreenManager ::getInstance().onInPlayerPageChanged(isInPage);
-    // 离开播放器页面时，清理文件管理器创建的临时软链接
-    if (!isInPage) {
-        mod::filemanager::MusicPlayer::getInstance().cleanupTempSymlinks();
-    }
+    mod::ScreenManager::getInstance().onInPlayerPageChanged(isInPage);
+    // 离开播放器页面**不能**删临时软链接：宿主 YMediaPlayerManager 还拿着那条 localFile，
+    // onClickedPlay 会先查它是否存在，链接一没就直接 fileNotExist() + onResetPlayer()，
+    // 回到播放页按播放键再也不会有反应。链接由 MusicPlayer 自己管（进程内留存、启动时清）。
+    mod::ScreenManager::getInstance().resetInactivityTimer();
     return origin(self, a2, a3, a4, a5);
 }
-#else
-PEN_HOOK(uint64, _ZN7YGlobal27isInPlayerCenterPageChangedEv, uint64 self) {
-    bool isInPage = PEN_CALL(bool, "_ZNK7YGlobal20isInPlayerCenterPageEv", uint64)(self);
-    mod::ScreenManager::getInstance().onInPlayerPageChanged(isInPage);
-    // 离开播放器页面时，清理文件管理器创建的临时软链接
-    if (!isInPage) {
-        mod::filemanager::MusicPlayer::getInstance().cleanupTempSymlinks();
-    }
-    return origin(self);
-}
-#endif
 
-// 二代为额外 dummy 参数转发（self, a5, a2, a3, a4）
-#if PL_BUILD_YDP02X
 PEN_HOOK(
     uint64,
     _ZN19YMediaPlayerManager16playStateChangedEv,
@@ -327,16 +406,9 @@ PEN_HOOK(
     uint64 a4,
     uint64 a5
 ) {
-    mod::ScreenManager ::getInstance().onPlayStateChanged(
-        PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", uint64)(self)
-    );
-    return origin(self, a5, a2, a3, a4);
-}
-#else
-PEN_HOOK(uint64, _ZN19YMediaPlayerManager16playStateChangedEv, uint64 self) {
     mod::ScreenManager::getInstance().onPlayStateChanged(
         PEN_CALL(PlayState, "_ZNK19YMediaPlayerManager9playStateEv", uint64)(self)
     );
-    return origin(self);
+    // origin 的实参按 ABI 顺序 a2,a3,a4,a5 传，调换会让回读到的 playState 变成别的字段。
+    return origin(self, a2, a3, a4, a5);
 }
-#endif

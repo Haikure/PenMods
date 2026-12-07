@@ -13,14 +13,16 @@
 #include <QAbstractListModel>
 #include <QDir>
 #include <QFileInfo>
-#include <QThread>
 #include <QMutex>
+#include <QThread>
+#include <QTimer>
 
 namespace mod::filemanager {
 
 class FileManager : public QAbstractListModel, public Singleton<FileManager>, private Logger {
     Q_OBJECT
 
+    Q_PROPERTY(QStringList breadcrumbs READ getBreadcrumbs NOTIFY currentTitleChanged);
     Q_PROPERTY(QString currentTitle READ getCurrentTitle NOTIFY currentTitleChanged);
     Q_PROPERTY(int order READ getOrder WRITE setOrder NOTIFY orderChanged);
     Q_PROPERTY(bool orderReversed READ getOrderReversed WRITE setOrderReversed NOTIFY orderReversedChanged);
@@ -31,6 +33,7 @@ class FileManager : public QAbstractListModel, public Singleton<FileManager>, pr
 
     // File visibility
     Q_PROPERTY(bool showHiddenFiles READ getShowHiddenFiles WRITE setShowHiddenFiles NOTIFY showHiddenFilesChanged);
+    Q_PROPERTY(bool rootMode READ getRootMode NOTIFY rootModeChanged);
 
 public:
     [[nodiscard]] int rowCount(const QModelIndex& parent) const override;
@@ -47,7 +50,11 @@ public:
 
     Q_INVOKABLE QString getCurrentPathString() const;
 
-    Q_INVOKABLE bool changeDir(const QString& dir);
+    Q_INVOKABLE bool    changeDir(const QString& dir);
+    Q_INVOKABLE bool    navigateToAncestor(int depth);
+    QStringList         getBreadcrumbs() const;
+    Q_INVOKABLE QString fileNameAt(int row) const;
+    Q_INVOKABLE int     indexOfFile(const QString& name) const;
 
     Q_INVOKABLE [[nodiscard]] bool canCdUp() const;
 
@@ -61,6 +68,11 @@ public:
     Q_INVOKABLE void reset();
 
     Q_INVOKABLE void remove(const QString& fileName);
+
+    Q_INVOKABLE bool setRootMode(bool enabled, const QString& password = {});
+    bool             getRootMode() const { return mRootMode; }
+    Q_INVOKABLE void confirmRemoval(const QString& path);
+    Q_INVOKABLE void cancelRemoval();
 
     Q_INVOKABLE void rename(const QString& fileName, const QString& newFileName);
 
@@ -93,12 +105,13 @@ public:
     [[nodiscard]] bool getHidePairedLyrics() const;
 
     void setHidePairedLyrics(bool);
-    
+
     [[nodiscard]] bool getShowHiddenFiles() const;
 
     void setShowHiddenFiles(bool);
 
-    Q_INVOKABLE bool playFromView(const QString& fileName);
+    Q_INVOKABLE qint64 playbackPosition(const QString& fileName, bool audio);
+    Q_INVOKABLE void   playFromView(const QString& fileName, bool resume = false);
 
     Q_INVOKABLE void executeFile(const QString& fileName);
 
@@ -111,6 +124,10 @@ signals:
     void orderReversedChanged();
 
     void directoryChanged();
+    void directoryAboutToChange(bool backwards);
+    void directoryLoaded();
+    void refreshing();
+    void refreshed();
 
     void hasMoreChanged();
 
@@ -119,8 +136,11 @@ signals:
     // MusicPlayer
 
     void hidePairedLyricsChanged();
-    
+
     void showHiddenFilesChanged();
+
+    void rootModeChanged();
+    void rootRemovalConfirmationRequired(const QString& path);
 
 private:
     friend Singleton<FileManager>;
@@ -128,22 +148,35 @@ private:
 
     // FileManager
 
-    enum class UserRoles { FileName = Qt::UserRole + 1, IsDirectory, SizeString, ExtensionName, ExtensionIcon, IsExecutable, IsSymLink };
+    enum class UserRoles {
+        FileName = Qt::UserRole + 1,
+        IsDirectory,
+        SizeString,
+        ExtensionName,
+        ExtensionIcon,
+        IsExecutable,
+        IsSymLink
+    };
 
     // Natural language comparison function for semantic sorting
-    static bool naturalCompare(const QString &a, const QString &b);
+    static bool naturalCompare(const QString& a, const QString& b);
 
     std::string mClassName{"fm"};
     json        mCfg;
 
     const QString mRoot{"/userdisk/Music"};
+    bool          mRootMode{false};
+    QString       mPendingRemoval;
+    QString       browseRoot() const;
+    bool          pathAllowed(const QString& path) const;
+    void          removeEntry(const QString& fileName);
 
     // Inotify variables
-    int mInotifyFd{-1};
-    int mWatchFd{-1};
-    QThread* mInotifyThread{nullptr};
-    mutable QMutex mInotifyMutex;
-    std::atomic<bool>  mShouldNotifyDirChanged{true};
+    int               mInotifyFd{-1};
+    int               mWatchFd{-1};
+    QThread*          mInotifyThread{nullptr};
+    mutable QMutex    mInotifyMutex;
+    std::atomic<bool> mShouldNotifyDirChanged{true};
 
     int  mOrder;
     bool mOrderReversed;
@@ -153,9 +186,11 @@ private:
     int                                     mProxyCount{};
 
     // 路径历史栈，用于跟踪包括软链接在内的路径变化
-    std::vector<QString>                    mPathHistory;
+    std::vector<QString> mPathHistory;
 
-    void _initCurrentDir();
+    void    _initCurrentDir();
+    void    finishDirectoryChange();
+    QTimer* mRefreshTimer{nullptr};
 
     // Inotify functions
     void setupInotify();

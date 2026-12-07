@@ -13,8 +13,119 @@
 #include "common/util/System.h"
 
 #include "base/YEnum.h"
+#include "base/YPointer.h"
+#include "common/Event.h"
+#include <QDir>
+#include <QFileInfo>
+#include <QImage>
+#include <QImageWriter>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickView>
+#include <QTimer>
 
 using namespace mod;
+
+namespace {
+class QmlPageProbe final : public QObject {
+public:
+    explicit QmlPageProbe(QQuickView* view) : QObject(view), mView(view) {
+        spdlog::info("QEMU_PAGES_BEGIN");
+        mView->resize(800, 254);
+        mView->show();
+        if (QFileInfo::exists("/userdisk/PenMods/qml/FFmpegPlayer/libffmpegplayerplugin.so"))
+            mPages.append("audiopages/ExternalPlayerEmbedded");
+    }
+    void next() {
+        delete mObject;
+        mObject = nullptr;
+        if (mIndex == mPages.size()) {
+            spdlog::info("QEMU_PAGES_COMPLETE failures={}", mFailures);
+            deleteLater();
+            return;
+        }
+        const auto page = mPages[mIndex++];
+        QQmlComponent component(mView->engine(), QUrl("qrc:/qml/" + page + ".qml"));
+        mObject = component.create(QQmlEngine::contextForObject(mView->rootObject()));
+        if (!mObject) {
+            ++mFailures;
+            spdlog::error("QEMU_PAGE_FAILED {}: {}", page.toStdString(), component.errorString().toStdString());
+            QTimer::singleShot(0, this, [this] { next(); });
+            return;
+        }
+        mObject->setParent(this);
+        if (auto* item = qobject_cast<QQuickItem*>(mObject)) {
+            item->setParentItem(mView->rootObject());
+            item->setSize(QSizeF(mView->size()));
+            item->setZ(10000);
+            item->setVisible(true);
+        }
+        if (mObject->metaObject()->indexOfMethod("show()") >= 0)
+            QMetaObject::invokeMethod(mObject, "show", Qt::DirectConnection);
+        spdlog::info("QEMU_PAGE_OK {}", page.toStdString());
+        QTimer::singleShot(400, this, [this, page] {
+            const auto directory = qEnvironmentVariable("PENMODS_QEMU_SCREENSHOTS");
+            if (!directory.isEmpty()) {
+                QDir().mkpath(directory);
+                auto name = page;
+                name.replace('/', '_');
+                const auto frame = mView->grabWindow();
+                if (!frame.save(directory + '/' + name + ".png")) {
+                    spdlog::warn("QEMU_SCREENSHOT_FAILED {}: frame={}x{}, visible={}, exposed={}",
+                        page.toStdString(), frame.width(), frame.height(), mView->isVisible(), mView->isExposed());
+                    if (!frame.isNull()) frame.save(directory + '/' + name + ".ppm", "PPM");
+                    for (const auto& format : QImageWriter::supportedImageFormats())
+                        spdlog::info("QEMU_IMAGE_FORMAT {}", format.toStdString());
+                }
+            }
+            next();
+        });
+    }
+private:
+    QQuickView* mView;
+    QObject* mObject = nullptr;
+    int mIndex = 0, mFailures = 0;
+    QStringList mPages{
+        "settingpages/PenModsSettingPage", "settingpages/PenModsMaintenance", "settingpages/YSettingVolume",
+        "settingpages/YSettingUpdate", "settingpages/UpdateSourceSettings",
+        "settingpages/ChatAssistantSettings", "settingpages/AsrSettingPage",
+        "settingpages/YSettingTranslate", "input/YInputPage", "ChatAssistant",
+        "audiopages/FileManagerPage", "audiopages/ExternalPlayer",
+        "audiopages/FileManagerDrawerLayer", "audiopages/FileManagerSelector",
+        "assistant/dialogs/CapturePreviewPage", "settingpages/PenModsExperimental",
+        "components/YQuickMusicPlayer",
+        "settingpages/PenModsBattery", "settingpages/PenModsAntiEmbs", "settingpages/PenModsMusic",
+        "settingpages/YSettingBluetooth", "settingpages/ModelManagePage", "settingpages/PromptManagePage",
+        "YDictPage", "audioplayer/YAudioPlayer",
+    };
+};
+} // namespace
+
+// Opt-in smoke probe: compile and instantiate the migrated pages against the
+// actual vendor context. Present only in emulator builds, never device builds.
+static const bool qmlProbeRegistered = [] {
+    QObject::connect(&Event::getInstance(), &Event::beforeUiInitialization, [] {
+        if (qEnvironmentVariableIsSet("PENMODS_QEMU_CHECK_PAGES")) {
+            qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& message) {
+                spdlog::info("QEMU_QT {}", message.toStdString());
+            });
+        }
+    });
+    QObject::connect(&Event::getInstance(), &Event::uiCompleted, [] {
+        if (!qEnvironmentVariableIsSet("PENMODS_QEMU_CHECK_PAGES")) return;
+        QTimer::singleShot(1500, [] {
+            auto* view = YPointer<QQuickView>::getInstance();
+            if (!view || !view->rootObject()) {
+                spdlog::error("QEMU_PAGES_COMPLETE failures=1 (no root object)");
+                return;
+            }
+            (new QmlPageProbe(view))->next();
+        });
+    });
+    return true;
+}();
 
 #if PL_BUILD_YDP02X
 #define PEN_QEMU_SKU     "OVERHEAD_D2_SKU_EXA_ADV"
@@ -155,6 +266,9 @@ PEN_HOOK(int, _get_led_gpio, int id) { return id; }
 
 // block sound play
 
+#if PL_BUILD_YDP02X
+// The YDP03X constructors use the QProcess objects created by these methods.
+// Skipping their creation leaves null members and crashes before initUi.
 PEN_HOOK(void*, _ZN13YRecordCenter18startRecordProcessEv, void* self) {
     spdlog::warn("BANNED start record process.");
     return nullptr;
@@ -164,6 +278,7 @@ PEN_HOOK(void*, _ZN12YSoundCenter17startSoundProcessEv, void* self) {
     spdlog::warn("BANNED start sound process");
     return nullptr;
 }
+#endif
 
 PEN_HOOK(uint32, _ZN12YSoundCenter4playERK7QStringS2_S2_i, void* a1, void* a2, void* a3, void* a4, void* a5) {
     return 0;

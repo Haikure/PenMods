@@ -142,8 +142,8 @@ typedef struct PluginMediaCallbacks {
  *   }
  */
 typedef struct PluginMediaAPI {
-    uint32_t structSize; //!< 由宿主填充，插件只读
-    uint32_t abiVersion; //!< 由宿主填充，插件只读；当前为 PLUGIN_MEDIA_ABI_VERSION
+    uint32_t structSize;   //!< 由宿主填充，插件只读
+    uint32_t abiVersion;   //!< 由宿主填充，插件只读；当前为 PLUGIN_MEDIA_ABI_VERSION
 
     /**
      * @brief 声明媒体会话
