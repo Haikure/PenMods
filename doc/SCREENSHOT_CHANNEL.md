@@ -24,10 +24,14 @@ $ADB pull /tmp/penmods_shot-0.png
 日志每抓一次追加一行，成功形如：
 
 ```
-ok /tmp/penmods_shot-0.png 320x170 exposed=0
+ok /tmp/penmods_shot-0.png 800x254 exposed=1
 ```
 
+YDP03X 输出逻辑分辨率 800×254；YDP02X 为 320×170。`exposed` 的值随设备环境变化。
+
 ## 2. 为什么不用现成的办法
+
+以下外部截图工具的限制与坐标记录来自 YDP02X；三代同样可使用上述应用内截图通道。
 
 `AGENTS.md` 里的 `weston-screenshooter` 是首选，但它要求 weston 带 `--debug`。本机 cmdline 只有
 `weston --tty=2 -B=drm-backend.so --idle-time=0`，实测直接拒：

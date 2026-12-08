@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
     QTemporaryDir    temp;
     if (!temp.isValid() || argc != 2) return 2;
     const QString launcher = temp.path() + "/usr/bin/runDictPen";
-    const QString helper   = temp.path() + "/userdata/PenMods/penmods-update";
+    const QString helper   = temp.path() + mod::UpdateHelperPath;
     auto          write    = [](const QString& path, const QByteArray& text) {
         QDir().mkpath(QFileInfo(path).absolutePath());
         QFile file(path);
@@ -32,7 +32,11 @@ int main(int argc, char** argv) {
         return ok;
     };
     if (!check(!mod::updateLaunchStatusReady({}, launcher), "legacy helper must reject stock hook")) return 1;
-    const int result = QProcess::execute("sh", {QString::fromLocal8Bit(argv[1]), "--rootfs-prefix", temp.path()});
+    QStringList arguments{QString::fromLocal8Bit(argv[1]), "--rootfs-prefix", temp.path()};
+#if PL_BUILD_YDP03X
+    arguments << "--model" << "YDP03X";
+#endif
+    const int result = QProcess::execute("sh", arguments);
     if (result) return 2;
     if (!check(mod::updateLaunchStatusReady(ready, launcher), "modern helper recognizes guarded hook; UI must agree"))
         return 1;
@@ -53,8 +57,8 @@ int main(int argc, char** argv) {
         return 1;
     if (!write(
             launcher,
-            "#!/bin/sh\nstdbuf -o0 /userdata/PenMods/penmods-update run -- ./YoudaoDictPen -platform wayland > "
-            "$LOG_FILE 2>&1\n"
+            QByteArray("#!/bin/sh\nstdbuf -o0 ") + mod::UpdateHelperPath
+                + " run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1\n"
         ))
         return 2;
     if (!check(mod::updateLaunchStatusReady({}, launcher), "old helper without readiness retains legacy fallback"))

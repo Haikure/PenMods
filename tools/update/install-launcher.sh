@@ -3,18 +3,29 @@
 # scratch-file + rename; never overwrite an executing helper in place.
 set -eu
 prefix=
-if [ "${1:-}" = "--rootfs-prefix" ]; then
-    [ "$#" -eq 2 ] || { echo "usage: $0 [--rootfs-prefix DIR]" >&2; exit 1; }
-    prefix=$2
-    case "$prefix" in /*) ;; *) echo "prefix must be absolute" >&2; exit 1 ;; esac
-elif [ "$#" -ne 0 ]; then
-    echo "usage: $0 [--rootfs-prefix DIR]" >&2; exit 1
-fi
+model=YDP02X
+while [ "$#" -gt 0 ]; do
+    [ "$#" -ge 2 ] || { echo "usage: $0 [--model MODEL] [--rootfs-prefix DIR]" >&2; exit 1; }
+    case "$1" in
+        --rootfs-prefix)
+            prefix=$2
+            case "$prefix" in /*) ;; *) echo "prefix must be absolute" >&2; exit 1 ;; esac
+            ;;
+        --model) model=$2 ;;
+        *) echo "unknown option: $1" >&2; exit 1 ;;
+    esac
+    shift 2
+done
+case "$model" in
+    YDP03X) helper_path=/userdisk/PenMods/penmods-update ;;
+    YDP02X|YDPG3) helper_path=/userdata/PenMods/penmods-update ;;
+    *) echo "unsupported model: $model" >&2; exit 1 ;;
+esac
 launcher=$prefix/usr/bin/runDictPen
-helper=$prefix/userdata/PenMods/penmods-update
+helper=$prefix$helper_path
 backup=$launcher.pre-penmods-update
 [ -f "$launcher" ] && [ ! -L "$launcher" ] || { echo "runDictPen must be a regular file" >&2; exit 1; }
-[ -x "$helper" ] || { echo "install executable /userdata/PenMods/penmods-update first" >&2; exit 1; }
+[ -f "$helper" ] && [ ! -L "$helper" ] && [ -x "$helper" ] || { echo "install executable $helper_path first" >&2; exit 1; }
 original='stdbuf -o0 ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1'
 legacy='stdbuf -o0 /userdata/PenMods/penmods-update run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1'
 # Keep the safety boundary in the vendor shell: even a loader failure in the
@@ -112,17 +123,34 @@ replacement=$(cat <<'HOOK'
 # END PenMods guarded launcher v3
 HOOK
 )
+old_replacement=$replacement
+if [ "$model" = YDP03X ]; then
+    replacement=$(printf '%s\n' "$replacement" | sed 's|/userdata/PenMods/penmods-update|/userdisk/PenMods/penmods-update|g')
+fi
 guarded='        elif /userdata/PenMods/penmods-update run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then'
-counts=$(awk -v before="$original" -v after="$legacy" -v guarded="$guarded" '
+new_guarded="        elif $helper_path run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then"
+counts=$(awk -v before="$original" -v after="$legacy" -v guarded="$guarded" -v new_guarded="$new_guarded" '
     $0 == before { original++ }
     $0 == after { replacement++ }
-    $0 == guarded { guards++ }
+    $0 == guarded || $0 == new_guarded { guards++ }
     END { printf "%d %d %d", original, replacement, guards }
 ' "$launcher")
 if [ "$counts" = '0 0 1' ] && [ "$(awk '/^# BEGIN PenMods guarded launcher v3$/,/^# END PenMods guarded launcher v3$/' "$launcher")" = "$replacement" ]; then
     echo "PenMods guarded launcher already installed"; exit 0
 fi
-upgrade_v2=0
+upgrade_guard=0
+if [ "$model" = YDP03X ] && [ "$counts" = '0 0 1' ] && [ -f "$backup" ] && [ ! -L "$backup" ]; then
+    old_block=$(awk '/^# BEGIN PenMods guarded launcher v3$/,/^# END PenMods guarded launcher v3$/' "$launcher")
+    if [ "$old_block" = "$old_replacement" ]; then
+        normalized=$(awk -v original="$original" '
+            /^# BEGIN PenMods guarded launcher v3$/ { print original; skip=1; next }
+            /^# END PenMods guarded launcher v3$/ { skip=0; next }
+            !skip { print }
+        ' "$launcher")
+        [ "$normalized" = "$(cat "$backup")" ] || { echo "launcher differs from backup" >&2; exit 1; }
+        upgrade_guard=3
+    fi
+fi
 if [ "$counts" = '0 0 0' ] && [ -f "$backup" ] && [ ! -L "$backup" ]; then
     old_block=$(awk '/^# BEGIN PenMods guarded launcher v2$/,/^# END PenMods guarded launcher v2$/' "$launcher")
     old_digest=$(printf '%s\n' "$old_block" | sha256sum | awk '{print $1}')
@@ -133,18 +161,18 @@ if [ "$counts" = '0 0 0' ] && [ -f "$backup" ] && [ ! -L "$backup" ]; then
             !skip { print }
         ' "$launcher")
         [ "$normalized" = "$(cat "$backup")" ] || { echo "launcher differs from backup" >&2; exit 1; }
-        upgrade_v2=1
+        upgrade_guard=2
     fi
 fi
-case "$counts:$upgrade_v2" in
-    '0 1 0:0'|'1 0 0:0'|'0 0 0:1') ;;
+case "$counts:$upgrade_guard" in
+    '0 1 0:0'|'1 0 0:0'|'0 0 0:2'|'0 0 1:3') ;;
     *) echo "unrecognized or ambiguous runDictPen layout; refusing to modify" >&2; exit 1 ;;
 esac
 if [ -e "$backup" ] || [ -L "$backup" ]; then
     [ -f "$backup" ] && [ ! -L "$backup" ] || { echo "invalid existing launcher backup" >&2; exit 1; }
     # A v1 hook is upgraded in place; compare its normalized stock command.
     normalized=$(awk -v before="$legacy" -v after="$original" '{ if ($0 == before) print after; else print }' "$launcher")
-    if [ "$upgrade_v2" = 0 ]; then
+    if [ "$upgrade_guard" = 0 ]; then
         [ "$normalized" = "$(cat "$backup")" ] || { echo "launcher differs from existing backup" >&2; exit 1; }
     fi
 else
@@ -157,8 +185,8 @@ temporary=$launcher.penmods-update.$$
 trap 'rm -f "$temporary"' EXIT HUP INT TERM
 cp -p "$launcher" "$temporary"
 awk -v before="$original" -v old="$legacy" -v after="$replacement" '
-    /^# BEGIN PenMods guarded launcher v2$/ { print after; skip=1; next }
-    /^# END PenMods guarded launcher v2$/ { skip=0; next }
+    /^# BEGIN PenMods guarded launcher v[23]$/ { print after; skip=1; next }
+    /^# END PenMods guarded launcher v[23]$/ { skip=0; next }
     !skip { if ($0 == before || $0 == old) print after; else print }
 ' "$launcher" > "$temporary"
 sync

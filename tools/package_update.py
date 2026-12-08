@@ -179,7 +179,7 @@ cd "$package_dir"
 rm -f INSTALL_SUCCESSFULLY
 prefix=${PENMODS_BOOTSTRAP_PREFIX:-}
 case "$prefix" in ''|/*) ;; *) echo "bootstrap prefix must be absolute" >&2; exit 1 ;; esac
-module_dir=$prefix/userdata/PenMods
+module_dir=$prefix/@MODULE_DIR@
 root=$prefix/userdisk/PenMods/update-system
 helper=$module_dir/penmods-update
 snapshot_mode=--snapshot-only
@@ -201,12 +201,12 @@ sync
 if [ -n "$prefix" ]; then
     "$helper" --root "$root" --prefix "$prefix" --core-version 0.0.0 init "$snapshot_mode"
     "$helper" --root "$root" --prefix "$prefix" stage "$package_dir/core-descriptor.json" "$package_dir/core-package.zip"
-    sh "$package_dir/install-launcher.sh" --rootfs-prefix "$prefix"
+    sh "$package_dir/install-launcher.sh" --model @MODEL@ --rootfs-prefix "$prefix"
 else
     "$helper" --root "$root" --core-version 0.0.0 init "$snapshot_mode"
     "$helper" --root "$root" stage "$package_dir/core-descriptor.json" "$package_dir/core-package.zip"
     mount -o remount,rw /
-    sh "$package_dir/install-launcher.sh"
+    sh "$package_dir/install-launcher.sh" --model @MODEL@
 fi
 if [ "$reenabling" = 1 ]; then
     if [ -n "$prefix" ]; then
@@ -242,7 +242,8 @@ def create_bootstrap(args, inner):
     native = dict(inner)
     native["version"] = args.version
     payloads = {
-        "_do_update.sh": BOOTSTRAP_SCRIPT.encode(),
+        "_do_update.sh": BOOTSTRAP_SCRIPT.replace("@MODEL@", args.model).replace(
+            "@MODULE_DIR@", "userdisk/PenMods" if args.model == "YDP03X" else "userdata/PenMods").encode(),
         "penmods-update": args.bootstrap_helper.read_bytes(),
         "install-launcher.sh": args.bootstrap_installer.read_bytes(),
         "core-package.zip": args.output.read_bytes(),

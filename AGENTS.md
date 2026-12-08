@@ -2,6 +2,25 @@
 
 Guidance for AI coding agents working in this repository.
 
+## YDP03X Branch
+
+This branch adapts `main` for **YDP03X**, with an **800×254** UI and third-generation host ABI.
+Use `--build-platform=YDP03X` explicitly: xmake and manual CI inputs still default to YDP02X.
+Device builds here use Qt `/home/haiku/program/qt`, toolchain `zigcc`, and `build/ydp03x`;
+QEMU builds use a separate `build/ydp03x-qemu` directory and must not be deployed to hardware.
+
+- Editable resources: `resource/models/YDP03X/qml/`, restored using `scripts/unpack_qt_res.sh YDP03X`.
+  Preserve the merged `BaseQml`/`common` tree and native font manager. Never copy the YDP02X resource header.
+- Core libraries, player module and **update helper** live under `/userdisk/PenMods`.
+  The helper is `/userdisk/PenMods/penmods-update`; state is `/userdisk/PenModsconfig.json` (no intervening slash).
+  This keeps the helper on the partition retained during system recovery. Rootfs launch hooks may still need repair.
+- YDP03X does not initialize `VpuUnlock`, `OcrBackend` or `BluetoothStorage`, and does not manage `ppocr`.
+  Keep vendor OCR and existing board-specific input configuration. Bluetooth battery reporting remains enabled.
+- No built-in YDP03X update manifest exists; configure `updater.manifest_url`. Do not use the YDP02X default feed.
+- Historical YDP02X measurements, boot images, screen coordinates and legacy OTA instructions below are references
+  for that model, not YDP03X deployment instructions. Use [README.md](README.md),
+  [UPDATE_SYSTEM.md](doc/UPDATE_SYSTEM.md) and [YDP03X_MAIN_SYNC.md](doc/YDP03X_MAIN_SYNC.md) for this branch.
+
 ## What This Project Is
 
 PenMods is a runtime mod framework for **NetEase Youdao Dictionary Pen** devices (YDP02X, YDPG3, YDP03X). It produces `libPenMods.so`, injected via `LD_PRELOAD` into the closed-source `YoudaoDictPen` binary (ARM64 Linux, rk3326, Qt 5.15.2, glibc 2.27). Hooking is done via [Dobby](https://github.com/jmpews/Dobby).
@@ -12,29 +31,31 @@ Uses **xmake** (not CMake/Make). Do not run `xmake run` — its default `on_run`
 
 Configure (adapt paths as needed):
 ```
-xmake f --qt="..." --arch=arm64-v8a --build-platform=YDP02X --target-channel=dev --toolchain=zig -m release -vD --cross=aarch64-linux-gnu.2.27
+xmake f --qt="..." --arch=arm64-v8a --build-platform=YDP03X --target-channel=dev --toolchain=zigcc -m release -vD --cross=aarch64-linux-gnu.2.27
 ```
 
-On this dev machine (Qt at `$HOME/PenMods/aarch64-linux-qt-5.15.2`):
+On this dev machine (Qt at `$HOME/program/qt`):
 ```
 xmake f \
-  --qt="$HOME/PenMods/aarch64-linux-qt-5.15.2" \
+  --qt="$HOME/program/qt" \
   --arch=arm64-v8a \
-  --build-platform=YDP02X \
+  --build-platform=YDP03X \
   --target-channel=dev \
-  --toolchain=zig \
+  --toolchain=zigcc \
   -m release \
   -vD \
   --cross=aarch64-linux-gnu.2.27 \
+  --builddir=build/ydp03x --qemu=n \
   --force-debug-log=true -c
 ```
 - `--build-platform`: `YDP02X`, `YDPG3`, `YDP03X`
 - `--target-channel`: `dev`, `canary`, `beta`, `stable`
 - `--qemu=y` for emulator testing
 - `--cross=aarch64-linux-gnu.2.27` is **required** (glibc 2.27 compat on device)
-- Build defines: `PL_BUILD_YDP02X`, `PL_DEV_CHANNEL`, etc. (uppercased from config values)
+- Build defines: `PL_BUILD_YDP03X`, `PL_DEV_CHANNEL`, etc. (uppercased from config values)
 
-Targets: `xmake build PenMods` (`libPenMods.so`), `PenModsResources` (Qt resource overrides), `QrcExporter`.
+Targets: `xmake build PenMods` (`libPenMods.so`), `PenModsResources` (Qt resource overrides),
+`PenModsUpdate` (`penmods-update`), `QrcExporter`.
 
 PCH: `src/base/Base.h` (STL, Qt, spdlog, Hook.h). All `.cpp` files use it automatically.
 
@@ -85,7 +106,7 @@ regenerate it; do not patch the wrapper by hand.
 ### Common Services
 
 - `src/common/Event.h` — Qt signal/slot event bus: `beforeUiInitialization`, `uiCompleted`, `homeButtonPressed`, etc.
-- `src/mod/Config` — nlohmann_json backed by `/userdata/PenModsconfig.json` (module dir + `config.json`, no slash); macros `WRITE_CFG` / `UPDATE_CFG`. New keys added to defaults are auto-filled on load.
+- `src/mod/Config` — nlohmann_json backed by `/userdisk/PenModsconfig.json` on YDP03X (`/userdata/PenModsconfig.json` on YDP02X); macros `WRITE_CFG` / `UPDATE_CFG`. New keys added to defaults are auto-filled on load.
 - `src/common/Utils.h` — `exec()` (shell), `H()` (DJB2 hash for string dispatch), `showToast()`, `fuzzyLrcMatch()`
 - `src/common/service/Singleton.h` — CRTP base template for all major classes
 - `src/media/MediaSession` — `mediaSession` context property; a plugin that plays its own audio claims it to
@@ -359,29 +380,27 @@ Rules:
 ### QML Integration
 
 Package `com.github.penuniverse` (1.0). Context properties registered in Engine.cpp or constructors: `mod`, `musicPlayer`, `videoPlayer`, `textReader`, `fileManager`, `imageViewer`, `workBookTweaks`, `queryTweaks`, `columnDb`, `batteryInfo`, `locker`, `wallpaperManager`, `mediaSession`,
-`customDict`. `PageIndex` and `MediaSession` are uncreatable enum types. **All QML must fit 320×170 touchscreen** — prefer Youdao custom components over stock QML.
+`customDict`. `PageIndex` and `MediaSession` are uncreatable enum types. **YDP03X QML must fit 800×254** (YDP02X: 320×170) — prefer Youdao custom components over stock QML.
 
 ### QML Resource Workflow
 
-- Edit the source QML files under `resource/models/YDP02X/`. The whole `qml/` tree is listed in
+- Edit the source QML files under `resource/models/YDP03X/`. The whole `qml/` tree is listed in
   `.git/info/exclude`, so it is untracked/ignored by git — only the regenerated `qrc_qml.h` is committed. Stage
   that generated header together with the C++ changes.
-- A clone therefore has no editable sources: `scripts/unpack_qt_res.sh [YDP02X]` parses the committed header and writes the
+- A clone therefore has no editable sources: `scripts/unpack_qt_res.sh YDP03X` parses the committed header and writes the
   tree back out (in place, or to `-o DIR`), so a fresh checkout can be worked on. It restores each file's mtime from the
   header too, because `rcc` embeds mtimes; `--check` compares the tree against the header (exit 1 when out of sync) and
   `-f` overwrites files whose contents differ. Note that it cannot reproduce directory entry order, which `rcc` follows,
   so a regenerated header may order entries differently even when every file matches.
-- `resource/models/YDP02X/qrc_qml.h` is generated output. Never edit or format it manually, including whitespace-only fixes; any manual change will be overwritten by the next resource generation.
-- After any QML or bundled resource change, regenerate, build, and deploy with:
+- `resource/models/YDP03X/qrc_qml.h` is generated output. Never edit or format it manually, including whitespace-only fixes; any manual change will be overwritten by the next resource generation.
+- After any QML or bundled resource change, regenerate and build with:
   ```sh
-  cd scripts
-  ./gen_qt_res.sh YDP02X
-  cd ..
+  sh scripts/gen_qt_res.sh YDP03X
   xmake build PenModsResources
-  adb push ./build/linux/arm64-v8a/release/libPenModsResources.so /userdata/PenMods
   ```
 - Pure QML changes do not require rebuilding `PenMods` when the external `libPenModsResources.so` is deployed. `Engine.cpp` prefers the external resource library when it exists.
-- Restart the `YoudaoDictPen` process after pushing the resource library so the new `.so` is loaded.
+- On managed devices, package both libraries and stage with `/userdisk/PenMods/penmods-update`; never push over
+  managed aliases. Restart `YoudaoDictPen` after staging so the new generation is loaded.
 - The generated header may contain formatting artifacts from `rcc`; do not hand-edit the generated file to satisfy formatting or whitespace checks.
 
 ### Chatbot Vision Safety
@@ -604,24 +623,30 @@ infinite crash loop, which the firmware escalates into a `misc` `boot-recovery` 
 
 | Path | Content |
 |---|---|
-| `/userdata/PenMods/libPenMods.so` | Main mod library |
-| `/userdata/PenMods/libPenModsResources.so` | Optional Qt resource overrides |
+| `/userdisk/PenMods/libPenMods.so` | YDP03X main mod library |
+| `/userdisk/PenMods/libPenModsResources.so` | YDP03X Qt resource overrides |
+| `/userdisk/PenMods/penmods-update` | YDP03X standalone update helper |
+| `/userdisk/PenMods/update-system/` | Managed objects and generations |
+| `/userdata/PenMods/ydp03x-backup/` | Existing independent baseline backups; not guaranteed to survive system recovery |
 | `/userdisk/PenMods/plugins/<id>/` | Plugin directory |
-| `/userdata/PenModsconfig.json` | User config (note: no slash before `config.json`) |
+| `/userdisk/PenModsconfig.json` | YDP03X user config (note: no slash before `config.json`) |
 | `/userdata/applog/DictPen_<timestamp>.log` | `YoudaoDictPen` stdout: spdlog + QML `console.log` |
 | `/tmp/rime/` | librime logs |
 | `/userdisk/Music/Rime/` | Rime user/shared data dir |
 
 ## Release & OTA Update
 
-PenMods is distributed via OTA from the separate repo `Lyrecoul/penmods-ota`, whose manifest is fetched by
+YDP03X has no default OTA feed; use the model-specific bootstrap/component flow in `doc/UPDATE_SYSTEM.md`.
+The following older release-repository examples refer to YDP02X only.
+
+YDP02X is distributed via OTA from the separate repo `Lyrecoul/penmods-ota`, whose manifest is fetched by
 `src/mod/Updater.cpp` (`UH_MAIN_URL = https://cdn.jsdelivr.net/gh/lyrecoul/penmods-ota@main/updates.json`).
 Releasing touches three places: the version in this repo, a release tag here, and a new package + tag in the OTA repo.
 
 ### Unified update center (next-start activation)
 
-- `src/mod/UpdateCenter.*` owns the four managed packages (`core`, `player`, `mathjax`, `ppocr`), optional component auto-download settings, asynchronous verified downloads, and startup heartbeats. `Updater` still fetches/cache-selects the manifest and preserves legacy `next` version paths; its legacy install entry no longer executes downloaded scripts.
-- `xmake build PenModsUpdate` builds the independent Qt-free `/userdata/PenMods/penmods-update`. The launch hook replaces only the known app invocation in `/usr/bin/runDictPen`, runs on every guardian relaunch, and keeps the existing vendor environment/cwd/logging. Source installer: `tools/update/install-launcher.sh`; never run it against an unrecognized launcher layout.
+- `src/mod/UpdateCenter.*` owns `core`, `player`, `mathjax` on YDP03X (other models also manage `ppocr`), optional component auto-download settings, asynchronous verified downloads, and startup heartbeats. `Updater` still fetches/cache-selects the manifest and preserves legacy `next` version paths; its legacy install entry no longer executes downloaded scripts.
+- `xmake build PenModsUpdate` builds the independent Qt-free `/userdisk/PenMods/penmods-update` on YDP03X (`/userdata/PenMods/penmods-update` on other models). The launch hook replaces only the known app invocation in `/usr/bin/runDictPen`, runs on every guardian relaunch, and keeps the existing vendor environment/cwd/logging. Source installer: `tools/update/install-launcher.sh --model YDP03X`; never run it against an unrecognized launcher layout.
 - Immutable objects and version generations live under `/userdisk/PenMods/update-system` (MathJax alone is about 98 MB, too large for safe staging on `/userdata`). One durable generation pointer selects core, paired resources, and managed extensions. Mutable config/session/audio data retain their legacy paths via `util::getStateDirectory()`. Never change the active pointer while the old application is running.
 - Stage with `penmods-update stage DESCRIPTOR ZIP`; this publishes pending metadata only. `init --snapshot-only` imports the known-good baseline without changing live paths, for bootstrap installation. An explicit reinstall with `disabled` present uses `init --reinstall-snapshot`, then stages and installs the launch hook before `enable`; only that validated final step clears the marker. GC always retains the active generation while reinstall resets journal references. Actual aliases and active generation switch only before the next app exec. Each core candidate must advertise `health_protocol:1`, include both main/resource libraries, and send matching generation/token/PID heartbeats after UI completion. A failed or interrupted trial rolls back outside the candidate process before another launch. Do not use firmware boot slots or misc for these application updates.
 - `tools/package_update.py` emits deterministic data-only ZIPs, catalog entries on stdout, and native descriptors (`--descriptor`, string version). Optional bootstrap flags produce a separate legacy OTA archive that installs the stable helper, snapshots the baseline, stages the inner package, and hooks the launcher without overwriting live libraries. Do not manually create a success marker or reuse a mutable release URL. See `doc/UPDATE_SYSTEM.md`.
@@ -632,21 +657,21 @@ Releasing touches three places: the version in this repo, a release tag here, an
 - Use the managed staging flow for temporary builds on a device with the update launcher installed. Do not publish a Release, tag, or OTA manifest just to test locally. Never push over managed library symlinks, mutate objects/generations, or switch `active` by hand.
 - Before testing, keep a host-side copy of the original core ZIP and its native descriptor JSON, or save the original paired `libPenMods.so` and `libPenModsResources.so` and package them for restoration. Do not rely on the retained `previous` generation as a permanent backup; later updates/GC can retire it. Back up mutable configuration/data separately when testing migrations: generations do not snapshot those files.
 - A core test package must contain both libraries, even for a C++-only or resource-only change; use the matching unchanged library for the other half. Build the affected targets first, then copy the pair into a dedicated input directory such as `build/local-test/core/`.
-- Example for a YDP02X/dev 2.7.0 build (adapt version, model and channel to the actual binaries/device; dependencies still apply):
+- Example for a YDP03X/dev 2.7.7 build (adapt version, build and channel to the actual binaries/device):
 
 ```sh
-python3 tools/package_update.py --component core --version 2.7.0 --source build/local-test/core --output build/local-test/test-core.zip --descriptor build/local-test/test-core.json --download https://example.invalid/local/test-core.zip --model YDP02X --channel dev
+python3 tools/package_update.py --component core --version 2.7.7 --build 3 --source build/local-test/core --output build/local-test/test-core.zip --descriptor build/local-test/test-core.json --download https://example.invalid/local/test-core.zip --model YDP03X --channel dev
 adb push build/local-test/test-core.zip /userdisk/PenMods/test-core.zip
 adb push build/local-test/test-core.json /userdisk/PenMods/test-core.json
-adb shell '/userdata/PenMods/penmods-update stage /userdisk/PenMods/test-core.json /userdisk/PenMods/test-core.zip'
-adb shell '/userdata/PenMods/penmods-update status'
+adb shell '/userdisk/PenMods/penmods-update stage /userdisk/PenMods/test-core.json /userdisk/PenMods/test-core.zip'
+adb shell '/userdisk/PenMods/penmods-update status'
 ```
 
 - The placeholder HTTPS URL is descriptor metadata; local `stage` reads the supplied ZIP and does not download that URL. Local staging supports different builds with the same version; a version bump is not needed solely for this test. Use the normal data-only core package, not the bootstrap installer.
 - Successful `stage` creates `pending` only. Activate by restarting the app through the installed launcher, using the update-center restart action or `adb shell 'sync; killall -TERM YoudaoDictPen'`. Do not interrupt an ongoing download/staging operation. If the user has reserved UI operation for themselves, do not inject taps or swipes; leave UI validation to them.
 - After activation, check `status`: the intended generation must be `active`, with `pending:null`, `trial:null`, and no new `last_error`. Compare both deployed library SHA-256 hashes with the host pair and inspect startup QML errors. Same-version metadata alone does not identify the tested build.
 - There is currently **no run-once/automatically-return-after-testing mode and no explicit rollback CLI command**. A candidate that fails startup health verification rolls back automatically; a healthy candidate is automatically confirmed and remains current. Startup health does not prove feature correctness.
-- To return after functional testing, stage the saved original ZIP/descriptor and restart again. Staging only core retains the other selected components. To abandon a pending test **before activation**, run `adb shell '/userdata/PenMods/penmods-update cancel'`; this clears the whole pending combination, not just one component, and cannot cancel a running trial.
+- To return after functional testing, stage the saved original ZIP/descriptor and restart again. Staging only core retains the other selected components. To abandon a pending test **before activation**, run `adb shell '/userdisk/PenMods/penmods-update cancel'`; this clears the whole pending combination, not just one component, and cannot cancel a running trial.
 - After `stage` succeeds, the manually uploaded ZIP and descriptor can be removed from the device: the helper has copied/verified the payload into its own store. Clean up only the exact scratch files uploaded for this test after checking their paths; keep the original restore package on the host. Manually uploaded archives outside the store are not automatically deleted.
 - Cleanup boundaries: normal update-center download directories are removed on completion/failure/cancellation; helper GC runs during staging/cancellation and before app startup. It retains active/confirmed, previous, pending/trial, and backup-journal references, plus their shared objects. Several retained generations are expected. As currently implemented, downloads orphaned by a crash/forced exit have no next-start cleanup fallback; do not claim they are automatically reclaimed.
 
@@ -946,10 +971,15 @@ in UTC while the host is UTC+8, and `pidof YoudaoDictPen` normally reports two P
 
 ## Testing
 
-No test suite. Testing via QEMU emulator: build with `--qemu=y`, then `scripts/install.sh` copies the `.so` and launches QEMU + VNC. `EmulatorTweaks.cpp` (compiled only under `PL_QEMU`) stubs `exec()`/`popen()`, redirects DB paths, and blocks audio/recording.
+Use targeted host checks under `tools/`, `tools/update/`, `scripts/` and `tests/`. Update-helper build/test commands
+are in `tools/update/README.md`; for YDP03X use `tools/update/test_ydp03x.py` and run packaging tests with
+`PENMODS_UPDATE_TEST_MODEL=YDP03X`. QEMU verification uses `tools/test_ydp03x_qemu.py` with separately built
+`--qemu=y` libraries and a local `../pen` firmware tree. See `doc/YDP03X_MAIN_SYNC.md` for commands and limitations.
 
 ## Key Reference Docs
 
+- `doc/YDP03X_MAIN_SYNC.md` — branch adaptation, validation record and updater-path migration
+- `doc/UPDATE_SYSTEM.md` — current packaging, launcher migration and activation workflow
 - `doc/REVERSE_ENGINEERING.md` — hook details, memory layouts, deployment flow
 - `doc/HOOK_SYSTEM_ANALYSIS.md` — internal hooks vs PluginHookAPI
 - `doc/PLUGIN_HOOK_DEV_GUIDE.md` — guide for external plugins

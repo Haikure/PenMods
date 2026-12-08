@@ -58,8 +58,11 @@ object maps component IDs to min and/or max_exclusive version bounds. The comple
 resulting combination is checked, including dependencies of unchanged components.
 
 YDP03X builds use `/userdisk/PenMods` for the core/player aliases and keep independent
-core/resource backups under `/userdata/PenMods/ydp03x-backup`. The helper itself still
-lives at `/userdata/PenMods/penmods-update`. YDP03X excludes the ppocr component and
+core/resource backups under `/userdata/PenMods/ydp03x-backup`. The helper now lives at
+`/userdisk/PenMods/penmods-update`, alongside the core and version store, so it survives
+a system recovery that resets userdata. YDP02X/YDPG3 helpers remain under userdata.
+The baseline backups are not guaranteed to survive recovery; a completely unavailable
+userdisk also prevents the YDP03X helper itself from running. YDP03X excludes the ppocr component and
 leaves existing OCR files untouched. See [YDP03X migration](../../doc/YDP03X_MAIN_SYNC.md).
 
 The optional `build` field is a JSON integer from 1 through 2147483647. It is an
@@ -81,14 +84,19 @@ Cancel and failed-trial recovery retain the confirmed component's original build
 
 ## Bootstrap and launcher hook
 
+For YDP03X, bootstrap packaging selects the userdisk helper path and passes
+`--model YDP03X` to `install-launcher.sh`. Existing exact userdata v3 hooks are migrated
+after validating the saved stock launcher; modified blocks are rejected.
+The command examples below use the YDP03X helper path; use userdata for other models.
+
 The authored bootstrap shell installs the helper using a scratch file plus
 rename, then runs:
 
-    /userdata/PenMods/penmods-update init --reinstall-snapshot   # when disabled marker exists
-    /userdata/PenMods/penmods-update init --snapshot-only         # first install otherwise
-    /userdata/PenMods/penmods-update stage core-descriptor.json core-package.zip
-    sh install-launcher.sh
-    /userdata/PenMods/penmods-update enable
+    /userdisk/PenMods/penmods-update init --reinstall-snapshot   # when disabled marker exists
+    /userdisk/PenMods/penmods-update init --snapshot-only         # first install otherwise
+    /userdisk/PenMods/penmods-update stage core-descriptor.json core-package.zip
+    sh install-launcher.sh --model YDP03X
+    /userdisk/PenMods/penmods-update enable
 
 Only report installer success after all steps succeed. For a disabled reinstall,
 keep the marker until staging and exact launcher-hook installation both succeed;
@@ -227,6 +235,9 @@ Provide the nlohmann_json include directory, then build the test variant:
 
 For third-generation migration checks, add `-DPENMODS_MODEL='"YDP03X"'` to the
 compiler command and run `python3 tools/update/test_ydp03x.py PATH_TO_HELPER`.
+For packaging integration, run
+`PENMODS_UPDATE_TEST_MODEL=YDP03X PENMODS_UPDATE_TEST_HELPER=PATH_TO_HELPER python3 -B tools/test_package_update.py`.
+Build `tools/update_launch_status_test.cpp` with `-DPL_BUILD_YDP03X=1` to check the third-generation client probe.
 
 The shell-hook tests install the real hook into a temporary root and execute it
 with an unavailable helper, helper error/crash, and failed log open. They verify

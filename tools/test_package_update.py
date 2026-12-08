@@ -12,6 +12,7 @@ import zipfile
 
 TOOL = Path(__file__).with_name("package_update.py").resolve()
 INSTALLER = TOOL.parent / "update/install-launcher.sh"
+MODEL = os.environ.get("PENMODS_UPDATE_TEST_MODEL", "YDP02X")
 LAYOUTS = {
     "core": ["libPenMods.so", "libPenModsResources.so"],
     "player": ["FFmpegPlayer/libffmpegplayerplugin.so", "FFmpegPlayer/qmldir"],
@@ -50,7 +51,7 @@ class PackageTests(unittest.TestCase):
                    "--version", "2.7.0", "--source", str(source),
                    "--output", str(self.root / "package.zip"),
                    "--descriptor", str(self.root / "catalog.json"),
-                   "--download", "https://example.org/package.zip", "--model", "YDP02X", "--channel", "dev"]
+                   "--download", "https://example.org/package.zip", "--model", MODEL, "--channel", "dev"]
         result = subprocess.run(command + list(extra), text=True, capture_output=True)
         if expect:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -173,7 +174,7 @@ class PackageTests(unittest.TestCase):
         launcher = prefix / "usr/bin/runDictPen"
         launcher.parent.mkdir(parents=True, exist_ok=True)
         launcher.write_text('#!/bin/sh\n' + ('stdbuf -o0 ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1\n' if known_layout else 'unknown launcher\n'))
-        module = prefix / "userdata/PenMods"
+        module = prefix / ("userdisk/PenMods" if MODEL == "YDP03X" else "userdata/PenMods")
         module.mkdir(parents=True, exist_ok=True)
         library = module / "libPenMods.so"
         baseline = (self.root / "core/libPenMods.so").read_bytes() + b"old running main library"
@@ -212,6 +213,9 @@ class PackageTests(unittest.TestCase):
         self.assertIn(" stage ", calls[1])
         self.assertIn("penmods-update run --", launcher.read_text())
         self.assertTrue(launcher.with_name("runDictPen.pre-penmods-update").exists())
+        helper_path = "/userdisk/PenMods/penmods-update" if MODEL == "YDP03X" else "/userdata/PenMods/penmods-update"
+        self.assertIn(helper_path + " run --", launcher.read_text())
+        self.assertTrue((self.root / "filesystem" / helper_path.lstrip("/")).is_file())
 
     def test_bootstrap_failures_do_not_hook_or_leave_success_marker(self):
         stage = self.extract_bootstrap()

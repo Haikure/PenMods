@@ -2,6 +2,8 @@
 
 更新中心将主程序和可选扩展作为独立组件管理。下载首先校验大小和哈希，再交给独立原生启动器暂存。暂存产生待激活 generation；当前进程不切换版本，启动器在下次启动应用时激活。
 
+本分支面向 YDP03X。三代使用 `core`、`player`、`mathjax` 三个组件，保留原厂 OCR；下文 `ppocr` 格式仅供其他机型的公共实现参考。三代无内置默认清单，须在更新设置中配置 YDP03X 清单地址；旧 `updater.ydp03x_source` 会迁移到 `updater.manifest_url`，已有新键优先。
+
 ## 组件与发布清单
 
 组件 ID 固定为 `core`、`player`、`mathjax` 和 `ppocr`。清单继续保留旧 `status:200` 和 `versions`，扩展信息加入可选 `components` 数组：
@@ -20,7 +22,7 @@
       "unpacked_size": 456,
       "sha256": "64 lowercase hex characters",
       "download": "https://example/player.zip",
-      "model": "YDP02X",
+      "model": "YDP03X",
       "arch": "aarch64",
       "channel": "stable",
       "requires": {"core": {"min": "2.6.3", "max_exclusive": "3.0.0"}}
@@ -35,7 +37,7 @@
 
 `version` 保留三段语义化版本，用于界面展示与 `requires` 兼容范围；新增 `build` 表示每个组件独立、持续递增的发布序号（JSON 正整数，1..2147483647）。有构建号的两个包只按构建号判断新旧，数字越大越新；相同构建号不会重复更新，也不会因为显示版本变大而覆盖更高构建号。
 
-主程序构建号在 `xmake.lua` 的 `set_configvar('UPDATE_BUILD', 1)` 维护，生成到 `Version.h` 并编入主库。每次发布主程序，包括同版本修订，都要递增它，打包时传入相同的 `--build`。例如首次 `2.7.6 / build 1`，修订版 `2.7.6 / build 2`，之后 `2.7.7 / build 3`；升语义化版本时不能重置构建号。其他组件分别维护自己的序号。
+主程序构建号在 `xmake.lua` 的 `set_configvar('UPDATE_BUILD', ...)` 维护，生成到 `Version.h` 并编入主库。每次发布主程序，包括同版本修订，都要递增它，打包时传入相同的 `--build`。例如首次 `2.7.6 / build 1`，修订版 `2.7.6 / build 2`，之后 `2.7.7 / build 3`；升语义化版本时不能重置构建号。其他组件分别维护自己的序号。
 
 旧包省略 `build`，按未知 0 处理；比较涉及未知构建号时沿用语义化版本，显示版本相同时有构建号的包更新。旧清单继续可读，明确填写 0 则不是合法的新包构建号。同一显示版本可以保留多个不同构建号，客户端挑选构建号最大的目标；core 的旧 `versions` 迁移包条目与 `components` 普通包条目必须同时包含相同的 `version/build`，否则不会配成一对。`next` 仍限制到指定语义化版本，再选择该版本最新构建。
 
@@ -46,7 +48,7 @@
 ## 制作数据包
 
 ```sh
-python3 tools/package_update.py --component player --version 1.2.0 --build 12 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP02X --channel stable
+python3 tools/package_update.py --component player --version 1.2.0 --build 12 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP03X --channel stable
 ```
 
 [打包脚本](../tools/package_update.py)生成固定时间戳、稳定顺序和压缩方式的 ZIP。标准输出是可放入 `components[].versions[]` 的 JSON（version 为数组），`--descriptor` 保存可直接传给 native `stage` 的 JSON（version 为字符串）。正常数据包只复制规定的 payload，不打包安装脚本。core 元数据也输出 MD5，以兼容旧 `versions` 校验。`size` 与哈希对应完整 ZIP，`unpacked_size` 对应文件解压总大小。输入不能含软链接或特殊文件；库和程序必须是 little-endian aarch64 ELF。单文件最多 192 MiB，ZIP 最多 256 MiB，解压总量最多 512 MiB。
@@ -65,7 +67,7 @@ python3 tools/package_update.py --component player --version 1.2.0 --build 12 --
 旧客户端尚无独立启动器时，可由同一发布工具生成一次性的兼容外包，之后使用正常数据包。正常 core ZIP 与兼容外包必须使用不同文件名和发布 URL：
 
 ```sh
-python3 tools/package_update.py --component core --version 2.7.0 --source build/core-package --output build/core.zip --descriptor build/core.json --download https://example/core.zip --model YDP02X --channel dev --bootstrap-helper build/penmods-update --bootstrap-installer tools/update/install-launcher.sh --bootstrap-output build/bootstrap.zip --bootstrap-download https://example/bootstrap.zip --bootstrap-descriptor build/bootstrap.json
+python3 tools/package_update.py --component core --version 2.7.7 --build 3 --source build/core-package --output build/core.zip --descriptor build/core.json --download https://example/core.zip --model YDP03X --channel dev --bootstrap-helper build/ydp03x/linux/arm64-v8a/release/penmods-update --bootstrap-installer tools/update/install-launcher.sh --bootstrap-output build/bootstrap.zip --bootstrap-download https://example/bootstrap.zip --bootstrap-descriptor build/bootstrap.json
 ```
 
 兼容外包包含 `_do_update.sh`、`penmods-update`、`install-launcher.sh`、`core-package.zip`、`core-descriptor.json`。迁移脚本依次：原子安装 helper；以 `init --snapshot-only` 快照旧程序（版本记为未知）；校验并暂存内包；运行严格识别原启动命令的入口安装脚本；最后创建新成功标记。快照或 stage 失败时不修改启动入口。入口安装失败时 pending 仍未激活，原程序路径不变。迁移不会覆盖已映射的主库或资源库。
@@ -76,14 +78,14 @@ python3 tools/package_update.py --component core --version 2.7.0 --source build/
 
 ## 手动安装迁移包
 
-已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整 OTA 包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独下载主库和资源库无法补齐它。V2.7.0 / V2.7.1 的启动器存在冷启动故障，已安装的设备也应手动执行一次新版完整包，参见[修复教程](RECOVERY_2.7.3.md)。迁移包不负责原厂系统首次安装。
+已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整迁移包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独下载主库和资源库无法补齐它。迁移包不负责原厂系统首次安装。旧二代 V2.7.0 / V2.7.1 的故障记录见[修复教程](RECOVERY_2.7.3.md)，其中的二代发布包不能用于三代。
 
-从[对应 Release](https://github.com/Lyrecoul/PenMods/releases/tag/V2.7.3)下载 `update_v2.7.3.zip`，连接 ADB 后执行：
+取得包含本次路径修正的 **YDP03X 完整 bootstrap 包**，将文件名替换进以下命令。下例使用本地验收包名，不代表该文件已经公开发布：
 
 ```sh
-adb shell "mkdir -p /userdisk/PenMods/install-2.7.3"
-adb push update_v2.7.3.zip /userdisk/PenMods/install-2.7.3/
-adb shell "cd /userdisk/PenMods/install-2.7.3 && unzip -o update_v2.7.3.zip && sh _do_update.sh"
+adb shell 'mkdir -p /userdisk/PenMods/install-userdisk-updater'
+adb push PenMods-YDP03X-userdisk-bootstrap.zip /userdisk/PenMods/install-userdisk-updater/
+adb shell 'cd /userdisk/PenMods/install-userdisk-updater && unzip -o PenMods-YDP03X-userdisk-bootstrap.zip && sh _do_update.sh'
 ```
 
 命令成功后更新只处于待生效状态，回到软件更新页面刷新并重启应用即可；缺少新版页面的旧客户端可通过正常关机开机生效。不要直接覆盖正在运行的动态库。路径和启动脚本不匹配时迁移会报错并停止，不应手动伪造成功标记。
@@ -102,7 +104,7 @@ v3 启动钩子独立于 Mod 记录快速异常退出：helper 返回异常退�
 
 ## 启动器与事务
 
-启动器路径为 `/userdata/PenMods/penmods-update`，存储根目录默认 `/userdisk/PenMods/update-system`。所有命令支持 `--root ROOT`；主机测试还可用 `--prefix PREFIX`。
+YDP03X 启动器路径为 `/userdisk/PenMods/penmods-update`；YDP02X/YDPG3 仍使用 `/userdata/PenMods/penmods-update`。存储根目录默认 `/userdisk/PenMods/update-system`。所有命令支持 `--root ROOT`；主机测试还可用 `--prefix PREFIX`。三代仍保留 `/userdata/PenMods/ydp03x-backup` 作为既有基线备份；这些备份不保证在系统恢复后保留，也不能在整个 `/userdisk` 不可访问、升级器自身无法运行时提供救援。
 
 - `status` 输出 JSON：`installed`、`active`、`pending`、`trial`、`components`、`pending_components` 与 `last_error`。组件信息为 `{version,path}`。
 - `stage DESCRIPTOR_JSON ARCHIVE_ZIP` 再次校验哈希和 ZIP，安全解压到新目录，合并到已有 pending generation。不会激活。
@@ -121,7 +123,7 @@ active 指针同时选择主库、资源库与可选组件，避免跨版本混�
 
 ## 页面与自动下载
 
-`updateCenter.components` 始终提供四个组件，字段为 `id/name/installedVersion/availableVersion/note/sizeText/stateText/progress/available/installed/pending/busy/autoUpdate/canDownload`，另外有供诊断的 `state/error`。页面按 `canDownload` 决定安装或更新是否可操作。
+`updateCenter.components` 在三代提供三个组件，其他机型还包含 `ppocr`。字段为 `id/name/installedVersion/availableVersion/note/sizeText/stateText/progress/available/installed/pending/busy/autoUpdate/canDownload`，另外有供诊断的 `state/error`。页面按 `canDownload` 决定安装或更新是否可操作。
 
 软件更新首页以两行组件列表展示名称与简要状态，点选名称区域进入组件详情查看当前/可用版本、包大小、完整状态、组件介绍和更新说明。待生效提示随列表滚动，不压缩组件列表的可视区域；重启需经独立确认。更新设置首页统一提供自动更新、更新源、连接状态三个入口，各自进入独立子页；填写说明从更新源页进入，返回键逐级回退。
 

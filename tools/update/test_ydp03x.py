@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """YDP03X migration/recovery integration tests; build the helper with PENMODS_MODEL=YDP03X."""
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,46 @@ class Ydp03xTests(unittest.TestCase):
         self.assertFalse(shadow.is_symlink())
         self.assertEqual(shadow.read_bytes(), common.elf(b"vendor-ocr"))
         self.assertNotIn("ppocr", self.status()["components"])
+
+    def test_migrate_userdata_launcher_and_remove_old_helper(self):
+        launcher = self.prefix / "usr/bin/runDictPen"
+        launcher.parent.mkdir(parents=True)
+        stock = "#!/bin/sh\n# vendor setup\nstdbuf -o0 ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1\n"
+        launcher.write_text(stock)
+        old_helper = self.prefix / "userdata/PenMods/penmods-update"
+        old_helper.parent.mkdir(parents=True, exist_ok=True)
+        old_helper.write_text("#!/bin/sh\nexit 0\n")
+        old_helper.chmod(0o755)
+        installer = Path(__file__).with_name("install-launcher.sh")
+        command = ["sh", str(installer), "--rootfs-prefix", str(self.prefix)]
+        subprocess.run(command, check=True, capture_output=True)
+        old_launcher = launcher.read_bytes()
+        self.assertFalse(self.status()["launcher_ready"])
+        migration = command + ["--model", "YDP03X"]
+        # Missing new helper must leave the working old hook untouched.
+        self.assertNotEqual(subprocess.run(migration, capture_output=True).returncode, 0)
+        self.assertEqual(launcher.read_bytes(), old_launcher)
+        shutil.copy2(old_helper, self.mod / "penmods-update")
+        # Even when both executables exist, the old hook is not ready for the new core.
+        self.assertFalse(self.status()["launcher_ready"])
+        launcher.write_bytes(old_launcher.replace(b"sleep 16", b"sleep 1"))
+        self.assertNotEqual(subprocess.run(migration, capture_output=True).returncode, 0)
+        launcher.write_bytes(old_launcher)
+        subprocess.run(migration, check=True, capture_output=True)
+        self.assertTrue(self.status()["launcher_ready"])
+        self.assertNotIn("/userdata/PenMods/penmods-update", launcher.read_text())
+        backup = launcher.with_name("runDictPen.pre-penmods-update")
+        self.assertEqual(backup.read_text(), stock)
+        installed = launcher.read_bytes()
+        subprocess.run(migration, check=True, capture_output=True)
+        self.assertEqual(launcher.read_bytes(), installed)
+        old_helper.unlink()
+        self.assertTrue(self.status()["launcher_ready"])
+        # The launcher remains usable after userdata is reset.
+        shutil.rmtree(self.prefix / "userdata")
+        self.assertTrue(self.status()["launcher_ready"])
+        self.call("run", "--", "/bin/true")
+        self.assertEqual(self.status()["active"], self.baseline)
 
 
 # Exercise the same transactions and heartbeat failures as the second generation,

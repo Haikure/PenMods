@@ -579,15 +579,16 @@ public:
         auto launcher = device("/usr/bin/runDictPen");
         if (!fs::is_regular_file(fs::symlink_status(launcher)))
             return {false, "/usr/bin/runDictPen is missing or not a regular file"};
-        auto helper = device("/userdata/PenMods/penmods-update");
+        const auto helperPath = (kModuleDirectory / "penmods-update").string();
+        auto       helper     = device(helperPath);
         if (!fs::is_regular_file(fs::symlink_status(helper)) || access(helper.c_str(), X_OK) != 0)
-            return {false, "/userdata/PenMods/penmods-update is missing or not executable"};
+            return {false, helperPath + " is missing or not executable"};
         const std::string hooked =
-            "stdbuf -o0 /userdata/PenMods/penmods-update run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
+            "stdbuf -o0 " + helperPath + " run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
         const std::string guarded =
-            "    elif /userdata/PenMods/penmods-update run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then";
+            "    elif " + helperPath + " run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then";
         const std::string safeGuarded =
-            "        elif /userdata/PenMods/penmods-update run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then";
+            "        elif " + helperPath + " run -- stdbuf -o0 ./YoudaoDictPen -platform wayland; then";
         const std::string stock = "stdbuf -o0 ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
         std::ifstream     input(launcher);
         std::string       line;

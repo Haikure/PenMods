@@ -33,7 +33,7 @@
 
 namespace mod {
 namespace {
-constexpr auto   Helper      = "/userdata/PenMods/penmods-update";
+constexpr auto   Helper      = UpdateHelperPath;
 constexpr qint64 MaxArchive  = 256LL * 1024 * 1024;
 constexpr qint64 MaxUnpacked = 512LL * 1024 * 1024;
 

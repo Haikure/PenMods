@@ -6,6 +6,11 @@
 #include <QJsonObject>
 
 namespace mod {
+#if PL_BUILD_YDP03X
+inline constexpr auto UpdateHelperPath = "/userdisk/PenMods/penmods-update";
+#else
+inline constexpr auto UpdateHelperPath = "/userdata/PenMods/penmods-update";
+#endif
 // Check the actual next-start invocation even with an older helper that only
 // reports the version store as installed. File presence alone is insufficient.
 inline bool updateLaunchHookReady(const QString& launcher = "/usr/bin/runDictPen") {
@@ -15,7 +20,7 @@ inline bool updateLaunchHookReady(const QString& launcher = "/usr/bin/runDictPen
     if (!file.open(QIODevice::ReadOnly)) return false;
     const QByteArray original = "stdbuf -o0 ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
     const QByteArray managed =
-        "stdbuf -o0 /userdata/PenMods/penmods-update run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
+        QByteArray("stdbuf -o0 ") + UpdateHelperPath + " run -- ./YoudaoDictPen -platform wayland > $LOG_FILE 2>&1";
     int originals = 0, hooks = 0;
     for (const auto& line : file.readAll().split('\n')) {
         originals += line == original;

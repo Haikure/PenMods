@@ -1,8 +1,8 @@
-# PenMods
+# PenMods · YDP03X
 
 PenMods 是面向网易有道词典笔经典系统的运行时扩展，为设备提供 AI 助手、文件与媒体管理、查词增强和系统设置等功能。
 
-当前主要适配 **YDP02X**。其他型号与固件的兼容性请以对应版本的发布说明为准。
+本分支基于 `main`，面向 **YDP03X（三代）** 适配，使用原厂 **800×254** 界面和三代宿主接口。通用功能随主分支跟进；三代差异与验证记录见[主分支同步记录](doc/YDP03X_MAIN_SYNC.md)。安装包、资源库和更新清单均须匹配 YDP03X。
 
 ## 主要功能
 
@@ -15,17 +15,31 @@ PenMods 是面向网易有道词典笔经典系统的运行时扩展，为设备
 
 部分功能需要配置外部服务或安装可选组件。
 
+本分支保留原厂 OCR，不启用 PP-OCR 后端替换、VPU 解锁和蓝牙持久化。蓝牙耳机电量功能仍可用；播放器沿用设备已有的解码能力。
+
 AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF 输入的接口开启「PDF 附件」，或使用同一开关启用官方 `deepseek-flash` 的文件解析。
 
 ## 安装与更新
 
-从 [Releases](https://github.com/Lyrecoul/PenMods/releases) 获取发布包，并阅读对应版本说明。
+从 [Releases](https://github.com/Lyrecoul/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支没有内置默认在线更新源，需要在更新设置中填写三代清单地址。
 
-- **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器、MathJax 和 PP-OCRv5。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
+- **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器和 MathJax。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
 - **从旧版迁移，或提示更新启动器未安装**：按[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行完整迁移包。
 - **原厂系统首次安装**：需要匹配设备与固件的底座安装方案；完整迁移包不提供首次安装功能。
 
-> **V2.7.0 / V2.7.1 用户**：请先阅读[启动故障修复与迁移教程](doc/RECOVERY_2.7.3.md)。仅更新 core 或替换动态库无法修复旧启动器。
+### 三代设备路径
+
+| 内容 | 路径 |
+| --- | --- |
+| 主库 | `/userdisk/PenMods/libPenMods.so` |
+| 资源库 | `/userdisk/PenMods/libPenModsResources.so` |
+| 独立升级器 | `/userdisk/PenMods/penmods-update` |
+| 更新版本仓库 | `/userdisk/PenMods/update-system/` |
+| 播放器 QML 模块 | `/userdisk/PenMods/qml/FFmpegPlayer/` |
+| 插件 | `/userdisk/PenMods/plugins/` |
+| 配置文件 | `/userdisk/PenModsconfig.json`（`PenMods` 后没有斜杠） |
+
+升级器与主库统一放在 `/userdisk`，该分区在系统恢复时保留。系统恢复仍可能还原 `/usr/bin/runDictPen` 和原厂程序，保留文件不等于自动恢复加载入口；重新安装入口需使用匹配的三代底座及迁移包。
 
 ## 使用须知
 
@@ -40,23 +54,25 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 - [`src/mod/Mod.cpp`](src/mod/Mod.cpp)：进程初始化与各模块的启动顺序。
 - [`src/mod/Engine.cpp`](src/mod/Engine.cpp)：QML 上下文注册和资源加载；[`src/common/Event.h`](src/common/Event.h) 提供生命周期事件。
 - [`src/base/`](src/base/)：Hook、符号解析与宿主类型；其他功能按模块放在 `src/` 下。
-- [`src/mod/Config.cpp`](src/mod/Config.cpp)：配置默认值与迁移。设备配置文件为 `/userdata/PenModsconfig.json`。
+- [`src/mod/Config.cpp`](src/mod/Config.cpp)：配置默认值与迁移。三代配置文件为 `/userdisk/PenModsconfig.json`。
 
 ### 构建
 
 需要 Linux、Git、xmake、Zig、AArch64 交叉工具链（glibc 2.27）、目标端 Qt 5.15.2 SDK，以及主机可运行的 Qt 工具（如 `moc`、`rcc`）。依赖安装和工具链版本可参考 [CI 配置](.github/workflows/build.yaml)。如需安装器源码，先运行 `git submodule update --init --recursive`。
 
-以下以 YDP02X / dev 为例，在仓库根目录执行，并将 `--qt` 改为本机 SDK 路径：
+以下以 YDP03X / dev 为例，在仓库根目录执行，并将 `--qt` 改为本机 SDK 路径。本机 xmake 的 Zig 工具链名为 `zigcc`；CI 使用其安装版本提供的 `zig` 工具链。
 
 ```sh
 xmake f \
-  --qt="$HOME/PenMods/aarch64-linux-qt-5.15.2" \
+  --qt="$HOME/program/qt" \
   --arch=arm64-v8a \
   --build-platform=YDP03X \
   --target-channel=dev \
-  --toolchain=zig \
+  --toolchain=zigcc \
   -m release \
   --cross=aarch64-linux-gnu.2.27 \
+  --builddir=build/ydp03x \
+  --qemu=n \
   --force-debug-log=false \
   -c
 
@@ -66,24 +82,25 @@ xmake build PenModsUpdate    # 独立更新启动器 penmods-update
 ```
 
 - `--cross=aarch64-linux-gnu.2.27` 用于保持设备 glibc 兼容性，不要省略。
+- xmake 默认机型仍是 YDP02X，必须显式设置 `--build-platform=YDP03X`。
 - 调试时可启用 `--force-debug-log=true`；发布构建应关闭。若缓存的 `/tmp` Zig 编译器包装器丢失，重新执行配置命令。
-- 产物默认位于 `build/linux/arm64-v8a/release/`。不要直接执行 `xmake run`，其部署脚本含有开发者本机路径。
-- FFmpeg 播放器需设置 `PENMODS_WITH_PLAYER=1` 后单独构建 `ffmpegplayerplugin`；MathJax 与 PP-OCR 也有独立构建流程。播放器依赖和完整重编要求见[集成说明](external/ffmpeg-player/UPSTREAM.md)。
+- 上述配置的产物位于 `build/ydp03x/linux/arm64-v8a/release/`。不要直接执行 `xmake run`，其部署脚本含有开发者本机路径。
+- FFmpeg 播放器需在配置和构建时设置 `PENMODS_WITH_PLAYER=1`，单独构建 `ffmpegplayerplugin`；MathJax 也有独立构建流程。播放器依赖和完整重编要求见[集成说明](external/ffmpeg-player/UPSTREAM.md)。
 
 ### 修改 QML 资源
 
-YDP02X 的可编辑源码位于 `resource/models/YDP02X/qml/`，界面需适配 **320×170**。源码树未随仓库跟踪，新克隆需先从已提交的资源头还原：
+YDP03X 的可编辑源码位于 `resource/models/YDP03X/qml/`，界面需适配 **800×254**，保留三代 `BaseQml`、`common` 资源布局和原生字体管理器。源码树未随仓库跟踪，新克隆需先从已提交的资源头还原：
 
 ```sh
-scripts/unpack_qt_res.sh YDP02X
+scripts/unpack_qt_res.sh YDP03X
 ```
 
-拉取或合并包含资源头的更新后，先运行 `scripts/unpack_qt_res.sh YDP02X --check` 检查本地源码是否同步；无待保留的本地 QML 修改时，可用 `scripts/unpack_qt_res.sh YDP02X -f` 同步。若有本地修改，先备份并合并后再生成，避免将旧源码重新打包、覆盖已合并功能。
+拉取或合并包含资源头的更新后，先运行 `scripts/unpack_qt_res.sh YDP03X --check` 检查本地源码是否同步；无待保留的本地 QML 修改时，可用 `scripts/unpack_qt_res.sh YDP03X -f` 同步。若有本地修改，先备份并合并后再生成，避免将旧源码重新打包、覆盖已合并功能。
 
-修改后重新生成资源，并将生成的 `resource/models/YDP02X/qrc_qml.h` 随改动提交；不要手工编辑该文件：
+修改后重新生成资源，并将生成的 `resource/models/YDP03X/qrc_qml.h` 随改动提交；不要手工编辑该文件：
 
 ```sh
-(cd scripts && sh gen_qt_res.sh YDP02X)
+sh scripts/gen_qt_res.sh YDP03X
 xmake build PenModsResources
 ```
 
@@ -95,10 +112,14 @@ xmake build PenModsResources
 - 已安装更新启动器的设备应将成对运行库打包，通过 `penmods-update stage` 暂存后重启应用。测试前保存原版本的可恢复包，完成后可重新暂存原包恢复；具体打包方式见[更新系统说明](doc/UPDATE_SYSTEM.md#制作数据包)。
 - 不要覆盖正在运行的动态库，也不要直接修改受管版本目录或 `active` 指针。没有受管更新系统的手动部署也应先上传临时文件，再重命名并重启应用。
 - 重启后检查 `/userdata/applog/DictPen_*.log` 中的 QML 错误，并验证实际界面；设备截图方法见[截图通道](doc/SCREENSHOT_CHANNEL.md)。启动健康检查通过不代表功能验证通过。
+- 三代进程有时需要两次 TERM 才退出。记录原 PID，只向仍存活的原进程补发信号；启动入口有 16 秒冷却，勿连续杀掉新进程。
+- QEMU 使用单独的 `build/ydp03x-qemu` 目录和 `--qemu=y`，通过 `tools/test_ydp03x_qemu.py` 检查三代原程序与页面。模拟器产物不能部署真机；外设行为仍需实机验证，详见[构建与模拟](doc/YDP03X_MAIN_SYNC.md#构建与模拟)。
 
 ### CI 与发布
 
 [构建工作流](.github/workflows/build.yaml) 按构建输入路径触发，可手动运行。仅改文档、`mathjax-server/` 或 `tools/update/` 以外的工具不会触发该构建；新增构建输入时需同步更新 `push` 与 `pull_request` 的路径过滤。播放器默认不构建，手动触发时可选择启用。
+
+向 `YDP03X` 分支推送或提交 PR 时，CI 自动选择 YDP03X；手动触发时必须将 `build_platform` 改为 `YDP03X`，该输入默认仍为 `YDP02X`。
 
 CI 将对象文件、依赖记录、生成头和链接产物一起缓存，并按工具链版本、型号、渠道、模式和播放器开关隔离。`scripts/ci_source_mtimes.py` 只为内容 SHA-256 未变的跟踪文件恢复上次构建的时间戳，避免新 checkout 触发全量重编；改动文件仍正常重编。Zig 使用固定路径包装器，并缓存 Zig 与 xmake 的编译结果。首次构建、工具链或构建定义变化仍需完整构建；日志中的编译条目和缓存统计用于判断实际复用情况。
 
@@ -108,6 +129,8 @@ CI 的编译器参数使用 `build/ci-zig/zig-cc` 和 `zig-c++` 的绝对路径�
 
 ## 文档
 
+- [YDP03X 适配与验证记录](doc/YDP03X_MAIN_SYNC.md)
+- [YDP03X 内嵌播放器](doc/FFMPEG_PLAYER.md)
 - [更新中心与迁移](doc/UPDATE_SYSTEM.md)
 - [自定义词典](doc/CUSTOM_DICT_GUIDE.md)
 - [插件开发](doc/PLUGIN_DEV_GUIDE.md)
