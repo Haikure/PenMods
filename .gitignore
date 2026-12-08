@@ -9,7 +9,6 @@ __pycache__/
 !/resource/models/*/qrc_qml.h
 mathjax-server/node_modules
 mathjax-server/dist
-mathjax-server/package-lock.json
 
 # tools/ppocr-backend: fetched deps and build output
 /tools/ppocr-backend/build/

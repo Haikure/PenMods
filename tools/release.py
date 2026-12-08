@@ -18,6 +18,7 @@ import package_update
 MODEL = "YDP03X"
 CATALOG = "updates-YDP03X.json"
 ROOT = Path(__file__).resolve().parents[1]
+COMPONENT_NAMES = {"player": "视频播放器", "mathjax": "数学公式渲染"}
 
 
 def check_release_notes(tag, path):
@@ -95,6 +96,55 @@ def validate_catalog(catalog, channel):
                 raise ValueError("core releases require health_protocol 1")
 
 
+def component_releases(project=ROOT):
+    player = json.loads((project / "external/ffmpeg-player/release.json").read_text())
+    mathjax = json.loads((project / "mathjax-server/package.json").read_text())
+    releases = {"player": player,
+                "mathjax": {"version": mathjax["version"], "build": mathjax["penmods"]["updateBuild"]}}
+    for component, entry in releases.items():
+        if (not isinstance(entry.get("version"), str)
+                or package_update.version(entry["version"]) != entry["version"]
+                or type(entry.get("build")) is not int):
+            raise ValueError(f"invalid {component} version/build")
+        package_update.build_number(str(entry["build"]))
+    return releases
+
+
+def component_plan(previous, releases, channel):
+    if previous is not None:
+        validate_catalog(previous, channel)
+    plan = {}
+    for component, wanted in releases.items():
+        history = next((entry["versions"] for entry in (previous or {}).get("components", [])
+                        if entry["id"] == component), [])
+        version = [int(part) for part in wanted["version"].split(".")]
+        changed = True
+        for published in history:
+            old_build = published.get("build", 0)
+            if wanted["build"] < old_build or (not old_build and version < published["version"]):
+                raise ValueError(f"{component} version/build would regress a published component")
+            if wanted["build"] == old_build:
+                if version != published["version"]:
+                    raise ValueError(f"{component} version changed without increasing its build")
+                changed = False
+        plan[component] = changed
+    return plan
+
+
+def latest_catalog(github):
+    latest = github.release("latest")
+    if not latest:
+        return None
+    if not any(asset["name"] == CATALOG for asset in latest["assets"]):
+        raise ValueError("latest Release has no YDP03X catalog; refusing to discard component history")
+    with tempfile.TemporaryDirectory(prefix="penmods-release-catalog-") as directory:
+        github.download(latest["tag_name"], CATALOG, Path(directory))
+        path = Path(directory) / CATALOG
+        if path.stat().st_size > 1024 * 1024:
+            raise ValueError("previous catalog exceeds 1 MiB")
+        return json.loads(path.read_text())
+
+
 def merge_catalog(previous, context, core, bootstrap):
     catalog = copy.deepcopy(previous) if previous is not None else {
         "status": 200, "model": MODEL, "channel": context["channel"], "versions": [], "components": []}
@@ -115,7 +165,7 @@ def merge_catalog(previous, context, core, bootstrap):
     return catalog
 
 
-def package_release(context, repository, artifacts, output, previous=None):
+def package_release(context, repository, artifacts, output, previous=None, releases=None, mathjax_artifacts=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be OWNER/REPO")
     if output.exists() and any(output.iterdir()):
@@ -136,6 +186,28 @@ def package_release(context, repository, artifacts, output, previous=None):
     core = package_update.create_package(args)
     bootstrap = package_update.create_bootstrap(args, core)
     catalog = merge_catalog(previous, context, core, bootstrap)
+    releases = releases or {}
+    plan = component_plan(previous, releases, context["channel"])
+    for component, changed in plan.items():
+        if not changed:
+            continue
+        entry = releases[component]
+        component_prefix = f"PenMods-{MODEL}-{component}-{entry['version']}-build{entry['build']}"
+        source = artifacts / "qml" if component == "player" else mathjax_artifacts
+        if source is None:
+            raise ValueError(f"missing build artifacts for changed component {component}")
+        component_args = SimpleNamespace(
+            component=component, version=entry["version"], build=entry["build"], source=source,
+            output=output / (component_prefix + ".zip"), descriptor=output / (component_prefix + ".json"),
+            download=base + component_prefix + ".zip", model=MODEL, channel=context["channel"], requires=None,
+            note=f"{COMPONENT_NAMES[component]} {entry['version']}（构建 {entry['build']}）")
+        metadata = package_update.create_package(component_args)
+        existing_component = next((item for item in catalog["components"] if item["id"] == component), None)
+        if existing_component is None:
+            existing_component = {"id": component, "name": COMPONENT_NAMES[component], "versions": []}
+            catalog["components"].append(existing_component)
+        existing_component["versions"].insert(0, metadata)
+    validate_catalog(catalog, context["channel"])
     payload = (json.dumps(catalog, ensure_ascii=False, indent=2) + "\n").encode()
     if len(payload) > 1024 * 1024:
         raise ValueError("catalog exceeds the device 1 MiB limit")
@@ -169,24 +241,15 @@ class GitHub:
                  "--pattern", name, "--dir", str(directory))
 
 
-def publish(context, repository, artifacts, output, github=None, notes_file=ROOT / "CHANGELOG.md"):
+def publish(context, repository, artifacts, output, github=None, notes_file=ROOT / "CHANGELOG.md",
+            releases=None, mathjax_artifacts=None):
     check_release_notes(context["tag"], notes_file)
     github = github or GitHub(repository)
     existing = github.release("tags/" + context["tag"])
     if existing and not existing["draft"]:
         raise ValueError("release is already published; use a new tag and build instead of overwriting assets")
-    latest = github.release("latest")
-    previous = None
-    if latest:
-        if not any(asset["name"] == CATALOG for asset in latest["assets"]):
-            raise ValueError("latest Release has no YDP03X catalog; refusing to discard component history")
-        with tempfile.TemporaryDirectory(prefix="penmods-release-catalog-") as directory:
-            github.download(latest["tag_name"], CATALOG, Path(directory))
-            path = Path(directory) / CATALOG
-            if path.stat().st_size > 1024 * 1024:
-                raise ValueError("previous catalog exceeds 1 MiB")
-            previous = json.loads(path.read_text())
-    package_release(context, repository, artifacts, output, previous)
+    previous = latest_catalog(github)
+    package_release(context, repository, artifacts, output, previous, releases, mathjax_artifacts)
     files = sorted(output.iterdir())
     if not existing:
         github.run("release", "create", context["tag"], "--repo", repository, "--verify-tag", "--draft",
@@ -213,16 +276,19 @@ def publish(context, repository, artifacts, output, github=None, notes_file=ROOT
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    for name in ("context", "package", "publish"):
+    for name in ("context", "plan", "package", "publish"):
         command = subparsers.add_parser(name)
         command.add_argument("--tag", required=True)
         command.add_argument("--channel", required=True, choices=("dev", "canary", "beta", "stable"))
-        if name == "context":
+        if name in ("context", "plan"):
             command.add_argument("--github-output", type=Path)
+            if name == "plan":
+                command.add_argument("--repository", required=True)
         else:
             command.add_argument("--repository", required=True)
             command.add_argument("--artifacts", required=True, type=Path)
             command.add_argument("--output", required=True, type=Path)
+            command.add_argument("--mathjax-artifacts", type=Path)
             if name == "package":
                 command.add_argument("--previous", type=Path)
             else:
@@ -230,7 +296,10 @@ def main():
     args = parser.parse_args()
     try:
         context = release_context(args.tag, args.channel)
-        if args.command == "context":
+        if args.command in ("context", "plan"):
+            if args.command == "plan":
+                plan = component_plan(latest_catalog(GitHub(args.repository)), component_releases(), args.channel)
+                context.update({"build_" + component: str(changed).lower() for component, changed in plan.items()})
             if args.github_output:
                 with args.github_output.open("a") as stream:
                     for key, value in context.items():
@@ -238,9 +307,11 @@ def main():
             print(json.dumps(context))
         elif args.command == "package":
             previous = json.loads(args.previous.read_text()) if args.previous else None
-            package_release(context, args.repository, args.artifacts, args.output, previous)
+            package_release(context, args.repository, args.artifacts, args.output, previous,
+                            component_releases(), args.mathjax_artifacts)
         else:
-            publish(context, args.repository, args.artifacts, args.output, notes_file=args.notes_file)
+            publish(context, args.repository, args.artifacts, args.output, notes_file=args.notes_file,
+                    releases=component_releases(), mathjax_artifacts=args.mathjax_artifacts)
     except (ValueError, OSError, RuntimeError, argparse.ArgumentTypeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

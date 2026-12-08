@@ -34,7 +34,8 @@ PP-OCR 文件。三代原厂 OCR 的扫描结果接口仍供键盘输入、附�
   三个空闲时间；无法识别时保留现有配置，不写入二代板级模板。
 - 迁移旧 `updater.ydp03x_source` 至公共 `manifest_url`，已设置的新键优先。
   未自定义地址时读取本仓库最新 Release 的 `updates-YDP03X.json`，不会使用二代更新源。
-  `YDP03X-v*` tag 自动发布主程序与完整更新包，并继承独立播放器、MathJax 的目录记录；
+  `YDP03X-v*` tag 自动发布主程序与完整更新包，并按独立版本号选择构建播放器、MathJax；
+  未变化组件保留上一版目录记录，首次发布全部构建。
   具体规则见[自动发布说明](UPDATE_SYSTEM.md#tag-自动发布)。
 
 ## 防止连续崩溃进入 recovery

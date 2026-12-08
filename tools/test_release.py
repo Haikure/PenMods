@@ -158,6 +158,57 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "aarch64"):
             self.package()
 
+    def test_component_versions_control_first_publish_and_rebuilds(self):
+        releases = {"player": {"version": "1.0.0", "build": 9}, "mathjax": {"version": "1.0.0", "build": 9}}
+        self.assertEqual(release.component_plan(None, releases, "dev"), {"player": True, "mathjax": True})
+        previous = self.previous_catalog()
+        self.assertEqual(release.component_plan(previous, releases, "dev"), {"player": False, "mathjax": False})
+        releases["player"]["build"] = 10
+        self.assertEqual(release.component_plan(previous, releases, "dev"), {"player": True, "mathjax": False})
+        releases["player"] = {"version": "1.0.1", "build": 9}
+        with self.assertRaisesRegex(ValueError, "without increasing"):
+            release.component_plan(previous, releases, "dev")
+        releases["player"] = {"version": "1.0.0", "build": 8}
+        with self.assertRaisesRegex(ValueError, "regress"):
+            release.component_plan(previous, releases, "dev")
+
+    def test_unchanged_components_need_no_artifacts_and_keep_their_urls(self):
+        previous = self.previous_catalog()
+        releases = {"player": {"version": "1.0.0", "build": 9}, "mathjax": {"version": "1.0.0", "build": 9}}
+        catalog = release.package_release(self.context, self.repository, self.artifacts, self.output,
+                                          previous, releases)
+        self.assertEqual(catalog["components"][1:], previous["components"][1:])
+        self.assertEqual(len(list(self.output.iterdir())), 5)
+
+    def test_first_publish_packages_all_components_with_matching_hashes(self):
+        player = self.artifacts / "qml/FFmpegPlayer"
+        player.mkdir(parents=True)
+        (player / "libffmpegplayerplugin.so").write_bytes((self.artifacts / "libPenMods.so").read_bytes())
+        (player / "qmldir").write_text("module FFmpegPlayer\nplugin ffmpegplayerplugin\n")
+        mathjax = self.root / "mathjax"
+        mathjax.mkdir()
+        (mathjax / "mathjax-server").write_bytes((self.artifacts / "penmods-update").read_bytes())
+        releases = {"player": {"version": "1.0.6", "build": 1}, "mathjax": {"version": "1.0.0", "build": 1}}
+        catalog = release.package_release(self.context, self.repository, self.artifacts, self.output,
+                                          releases=releases, mathjax_artifacts=mathjax)
+        self.assertEqual([entry["id"] for entry in catalog["components"]], ["core", "player", "mathjax"])
+        self.assertEqual(len(list(self.output.iterdir())), 9)
+        for component in catalog["components"][1:]:
+            entry = component["versions"][0]
+            archive = self.output / entry["download"].rsplit("/", 1)[1]
+            self.assertEqual(entry["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+            self.assertEqual(entry["build"], releases[component["id"]]["build"])
+            with zipfile.ZipFile(archive) as packaged:
+                expected = {"FFmpegPlayer/libffmpegplayerplugin.so", "FFmpegPlayer/qmldir"} if component["id"] == "player" else {"mathjax-server"}
+                self.assertEqual(set(packaged.namelist()), expected)
+
+    def test_missing_changed_component_cannot_publish_partial_release(self):
+        github = FakeGitHub()
+        with self.assertRaises(ValueError):
+            release.publish(self.context, self.repository, self.artifacts, self.output, github, self.notes,
+                            releases={"mathjax": {"version": "1.0.0", "build": 1}})
+        self.assertFalse(github.writes)
+
     def test_packaging_is_reproducible_for_draft_resume(self):
         self.package()
         second = self.root / "second"

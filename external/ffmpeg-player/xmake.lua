@@ -20,7 +20,8 @@
 --   PENMODS_WITH_PLAYER=1 xmake f -c <原有配置...> && xmake build ffmpegplayerplugin
 --
 -- 需要时显式开启（内置播放器与 scripts/deploy_ffmpeg_player.sh 都要用到）。
-if not os.getenv("PENMODS_WITH_PLAYER") then
+local with_player = os.getenv("PENMODS_WITH_PLAYER")
+if not with_player or with_player == "" or with_player == "0" then
     -- 工程文件一次调用里会被求值多次，提示只打一次（xmake 的沙箱里没有 _G，直接写全局）
     if not __penmods_ffplayer_hint then
         __penmods_ffplayer_hint = true

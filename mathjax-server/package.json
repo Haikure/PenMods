@@ -1,6 +1,9 @@
 {
   "name": "mathjax-server",
   "version": "1.0.0",
+  "penmods": {
+    "updateBuild": 1
+  },
   "description": "Lightweight MathJax LaTeX to SVG rendering server for embedded systems.",
   "main": "bundle.js",
   "bin": "bundle.js",

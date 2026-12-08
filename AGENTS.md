@@ -637,13 +637,17 @@ infinite crash loop, which the firmware escalates into a `misc` `boot-recovery` 
 
 ## Release & OTA Update
 
-YDP03X uses `.github/workflows/release.yaml`: push `YDP03X-vX.Y.Z` (or `YDP03X-vX.Y.Z-bBUILD`
+YDP03X uses the tag jobs in `.github/workflows/build.yaml`: push `YDP03X-vX.Y.Z` (or `YDP03X-vX.Y.Z-bBUILD`
 for a same-version revision) after updating `set_version` and incrementing `UPDATE_BUILD` in `xmake.lua`.
 Update `CHANGELOG.md` too: its first level-two heading must exactly match the tag. The entire file supplies
 the Release body via `gh --notes-file`, including when an interrupted draft resumes.
 The tag must belong to `origin/YDP03X`; the workflow builds YDP03X/aarch64/dev, then publishes paired core,
 bootstrap, native descriptor, SHA256SUMS and `updates-YDP03X.json` as Release assets. `tools/release.py`
-inherits the previous Latest catalog, preserves independent player/MathJax releases and core history, and
+compares player (`external/ffmpeg-player/release.json`) and MathJax (`mathjax-server/package.json` version plus
+`penmods.updateBuild`) against Latest before building. First publication builds both; unchanged identities skip
+their builds and retain old asset URLs. Bump a component's build for every revision, even when version is unchanged.
+MathJax uses the committed npm lockfile on an ARM64 runner and smoke-tests the packaged executable.
+The publisher re-reads Latest under its job concurrency lock, preserves component/core history, and
 publishes only after every asset is uploaded. Never overwrite an existing public release. Every Release marked
 Latest must carry the full YDP03X catalog, including independently published components, because the client
 uses the repository-wide `/releases/latest/download/updates-YDP03X.json` URL. See `doc/UPDATE_SYSTEM.md`.

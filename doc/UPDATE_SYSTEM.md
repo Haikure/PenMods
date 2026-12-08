@@ -47,44 +47,55 @@
 
 ## Tag 自动发布
 
-[发布工作流](../.github/workflows/release.yaml)响应 `YDP03X-v*` tag，复用现有 ARM64 构建工作流。tag 必须指向 `YDP03X` 分支上的提交，版本必须与 `xmake.lua` 一致。每次发布递增 `UPDATE_BUILD`；例如将版本改为 `2.7.8`、构建号改为 `4`，提交并推送分支后运行：
+[发布工作流](../.github/workflows/build.yaml)响应 `YDP03X-v*` tag，与分支构建共用入口。tag 必须指向 `YDP03X` 分支上的提交，版本必须与 `xmake.lua` 一致。每次发布递增 `UPDATE_BUILD`；例如版本为 `2.7.8`、构建号为 `5`，提交并推送分支后运行：
 
 ```sh
-git tag YDP03X-v2.7.8
-git push origin YDP03X-v2.7.8
+git tag YDP03X-v2.7.8-b5
+git push origin YDP03X-v2.7.8-b5
 ```
 
-发布前同步更新根目录的 [`CHANGELOG.md`](../CHANGELOG.md)，第一条二级标题须为 `## YDP03X-v2.7.8`（与实际 tag 完全一致）。工作流在构建前检查它，发布和草稿续传时均使用文件全文作为 Release 正文，不自动生成提交列表。
+发布前同步更新根目录的 [`CHANGELOG.md`](../CHANGELOG.md)，第一条二级标题须与实际 tag 完全一致，例如 `## YDP03X-v2.7.8-b5`。工作流在构建前检查它，发布和草稿续传时均使用文件全文作为 Release 正文，不自动生成提交列表。
 
 同版本修订可使用 `YDP03X-v2.7.8-b5`，其中 `5` 必须等于源码构建号。当前工作流固定 `YDP03X / aarch64 / dev`，以兼容已有 dev 设备；设备严格匹配渠道，不能只将发布配置改成 stable 就期望 dev 设备接收。GitHub Release 正式发布与 PenMods 的内部渠道是两个独立概念。
 
-每次发布包含以下资产（以 `2.7.8 / build 4` 为例）：
+每次发布包含以下主程序资产（以 `2.7.8 / build 5` 为例）：
 
 | 文件 | 用途 |
 | --- | --- |
-| `PenMods-YDP03X-2.7.8-build4-core.zip` | 主库与资源库，供已安装启动器的设备更新 |
-| `PenMods-YDP03X-2.7.8-build4-core.json` | 可直接传给 `penmods-update stage` 的描述文件 |
-| `PenMods-YDP03X-2.7.8-build4-bootstrap.zip` | 完整更新包，额外包含升级器和启动入口安装脚本 |
+| `PenMods-YDP03X-2.7.8-build5-core.zip` | 主库与资源库，供已安装启动器的设备更新 |
+| `PenMods-YDP03X-2.7.8-build5-core.json` | 可直接传给 `penmods-update stage` 的描述文件 |
+| `PenMods-YDP03X-2.7.8-build5-bootstrap.zip` | 完整更新包，额外包含升级器和启动入口安装脚本 |
 | `updates-YDP03X.json` | 完整更新目录，包含主程序与已发布独立组件的版本记录 |
 | `SHA256SUMS` | 以上文件的 SHA-256 |
 
-JSON 沿用现有 `status / versions / components` 格式，发布工具额外记录根级 `model / channel`。`versions` 指向 bootstrap；`components` 中相同 `version/build` 的 core 指向普通更新包。播放器、MathJax 的版本、依赖、哈希和地址从上一个 Latest Release 原样继承，历史 core 记录也保留。首次发布尚无独立组件记录时不生成虚假的下载地址。客户端根据构建号选择最新版，无需另加 `latest` 字段。
+JSON 沿用现有 `status / versions / components` 格式，发布工具额外记录根级 `model / channel`。`versions` 指向 bootstrap；`components` 中相同 `version/build` 的 core 指向普通更新包。未变化的播放器、MathJax 的版本、依赖、哈希和地址从上一个 Latest Release 原样继承，新构建的组件加入对应列表，历史记录也保留。客户端根据构建号选择最新版，无需另加 `latest` 字段。
 
 设备通过固定的 `releases/latest/download/updates-YDP03X.json` 获取目录，目录内所有包均指向各自 tag 的 `releases/download/<tag>/<file>`，不会因下次发布而改变。自动检查默认开启、自动下载默认关闭；自动检查最多复用 24 小时清单，用户可手动检查刷新。
 
 发布脚本先取上一版目录，再生成并校验新资产，上传到草稿 Release，全部成功后才公开并设为 Latest。已有正式 Release 不覆盖；中断的草稿只在已上传资产与新产物逐字节一致时续传。构建号不递增、旧目录损坏或 Latest 缺少目录时停止发布，避免丢失记录。并发发布的目录合并串行执行。
 
-播放器与 MathJax 不随主程序 tag 构建。独立发布时使用下文打包工具，将生成的条目加入上一版完整目录对应的 `components[].versions`，保留其他组件与 `versions`，并将该完整目录作为同名资产上传后再设为 Latest。GitHub 的 Latest 是整个仓库共用的入口：**任何设为 Latest 的 Release 都必须携带完整的 YDP03X 目录**；其他机型或不含目录的临时发布不要设为 Latest。单独上传组件 ZIP 不会让设备发现它。
+播放器和 MathJax 使用各自的发布身份，由 tag 工作流自动比较并选择构建：
+
+| 组件 | 版本来源 | 构建号来源 |
+| --- | --- | --- |
+| player | `external/ffmpeg-player/release.json` 的 `version` | 同文件的 `build` |
+| mathjax | `mathjax-server/package.json` 的 `version` | 同文件的 `penmods.updateBuild` |
+
+第一次没有记录时构建；版本和构建号都相同则跳过，目录继续指向旧 Release 的资产。每次修订递增该组件的构建号，版本号可保持不变；只改版本不递增构建号、或低于已发布记录时停止发布。只修改组件源码、不调整发布身份，不会触发重新构建。需要构建时增加对应的 `PenMods-YDP03X-player-<version>-build<N>.zip` 或 `mathjax` ZIP 及 native 描述 JSON；它们是独立组件包，不并入 core/bootstrap。
+
+MathJax 在 ARM64 runner 上通过已锁定的 npm 依赖构建，避免主机平台安装过程裁掉 ARM64 的 resvg 模块；发布前运行打包后的程序检查 glibc 兼容性、健康接口及 PNG 渲染。发布阶段在串行锁内重新读取 Latest 并比较版本，缺少本次所需的任一组件产物就停止，不发布不完整目录。
+
+GitHub 的 Latest 是整个仓库共用的入口：**任何设为 Latest 的 Release 都必须携带完整的 YDP03X 目录**；其他机型或不含目录的临时发布不要设为 Latest。单独上传组件 ZIP 不会让设备发现它。
 
 仅在本地预览发布资产，不写入 GitHub：
 
 ```sh
-python3 -B tools/release.py package --tag YDP03X-v2.7.8 --channel dev \
+python3 -B tools/release.py package --tag YDP03X-v2.7.8-b5 --channel dev \
   --repository Haikure/PenMods --artifacts build/ydp03x/linux/arm64-v8a/release \
-  --output build/release-preview
+  --mathjax-artifacts mathjax-server/dist --output build/release-preview
 ```
 
-tag 仍须匹配当前源码版本；输出目录须为空。已有发布目录时添加 `--previous /path/to/updates-YDP03X.json`。
+tag 仍须匹配当前源码版本；输出目录须为空。已有发布目录时添加 `--previous /path/to/updates-YDP03X.json`，只需提供其中有更新的组件产物；首次打包则需要主程序、升级器、播放器 QML 模块和 MathJax 程序全部就绪。
 
 ## 制作数据包
 

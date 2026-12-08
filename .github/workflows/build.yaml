@@ -8,6 +8,7 @@ on:
   # always available for an on-demand build.
   push:
     branches: [main, YDP03X]
+    tags: ['YDP03X-v*']
     paths:
       - 'xmake.lua'
       - 'src/**'
@@ -19,9 +20,9 @@ on:
       - 'tools/test_package_update.py'
       - 'tools/release.py'
       - 'tools/test_release.py'
+      - 'tools/check_mathjax_release.py'
       - 'binary/xmake-git-*.pkg.tar.zst'
       - '.github/workflows/build.yaml'
-      - '.github/workflows/release.yaml'
   pull_request:
     branches: [main, YDP03X]
     paths:
@@ -35,9 +36,9 @@ on:
       - 'tools/test_package_update.py'
       - 'tools/release.py'
       - 'tools/test_release.py'
+      - 'tools/check_mathjax_release.py'
       - 'binary/xmake-git-*.pkg.tar.zst'
       - '.github/workflows/build.yaml'
-      - '.github/workflows/release.yaml'
   workflow_dispatch:
     inputs:
       build_platform:
@@ -60,20 +61,6 @@ on:
         description: '同时构建内嵌 FFmpeg 播放器插件（首次约 40 分钟：要从源码编译 FFmpeg/OpenSSL3/libass）'
         type: boolean
         default: false
-  workflow_call:
-    inputs:
-      build_platform:
-        type: string
-        required: true
-      target_channel:
-        type: string
-        required: true
-      build_mode:
-        type: string
-        default: release
-      build_player:
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -86,17 +73,39 @@ env:
   XMAKE_ROOT: y
   # xmake otherwise disables its compiler cache when it detects CI.
   XMAKE_ACTION_BUILD_CACHE: '1'
-  BUILD_PLATFORM: ${{ inputs.build_platform || ((github.base_ref == 'YDP03X' || github.ref_name == 'YDP03X') && 'YDP03X') || 'YDP02X' }}
+  BUILD_PLATFORM: ${{ inputs.build_platform || ((github.base_ref == 'YDP03X' || github.ref_name == 'YDP03X' || startsWith(github.ref_name, 'YDP03X-v')) && 'YDP03X') || 'YDP02X' }}
   TARGET_CHANNEL: ${{ inputs.target_channel || 'dev' }}
   BUILD_MODE: ${{ inputs.build_mode || 'release' }}
-  # 播放器插件默认不纳入构建：它的依赖链很重（见 external/ffmpeg-player/UPSTREAM.md）。
-  # 手动触发 workflow 并勾选 build_player 时才会一起编出来。
-  PENMODS_WITH_PLAYER: ${{ inputs.build_player && '1' || '' }}
 
 jobs:
+  prepare:
+    if: startsWith(github.ref, 'refs/tags/YDP03X-v')
+    runs-on: ubuntu-24.04
+    outputs:
+      build_player: ${{ steps.plan.outputs.build_player }}
+      build_mathjax: ${{ steps.plan.outputs.build_mathjax }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check release version and compare component versions
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/YDP03X
+          python3 -B tools/test_release.py
+          python3 -B tools/release.py plan --tag "$RELEASE_TAG" --channel dev \
+            --repository "$GITHUB_REPOSITORY" --github-output "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: ${{ !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.build_player && 90 || 45 }}
+    timeout-minutes: ${{ (inputs.build_player || needs.prepare.outputs.build_player == 'true') && 90 || 45 }}
+    env:
+      PENMODS_WITH_PLAYER: ${{ (inputs.build_player || needs.prepare.outputs.build_player == 'true') && '1' || '' }}
     container:
       image: archlinux:latest
 
@@ -290,4 +299,62 @@ jobs:
         with:
           name: PenMods-${{ env.BUILD_PLATFORM }}-${{ github.sha }}
           path: build/linux/arm64-v8a/
+          if-no-files-found: error
           retention-days: 7
+
+  mathjax:
+    needs: prepare
+    if: needs.prepare.outputs.build_mathjax == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: mathjax-server/package-lock.json
+      - name: Build and smoke-test ARM64 MathJax
+        run: |
+          cd mathjax-server
+          npm ci
+          bash build.sh
+          cd ..
+          python3 tools/check_mathjax_release.py mathjax-server/dist/mathjax-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MathJax-YDP03X-${{ github.sha }}
+          path: mathjax-server/dist/mathjax-server
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build, mathjax]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.mathjax.result == 'success' || needs.mathjax.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: penmods-ydp03x-release-catalog
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PenMods-YDP03X-${{ github.sha }}
+          path: build/release-input
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.build_mathjax == 'true'
+        with:
+          name: MathJax-YDP03X-${{ github.sha }}
+          path: build/mathjax-input
+      - name: Package changed components and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 -B tools/release.py publish --tag "$RELEASE_TAG" \
+            --repository "$GITHUB_REPOSITORY" --channel dev \
+            --artifacts build/release-input/release --mathjax-artifacts build/mathjax-input \
+            --output build/release-assets --notes-file CHANGELOG.md
