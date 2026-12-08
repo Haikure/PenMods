@@ -129,7 +129,7 @@ CI 的编译器参数使用 `build/ci-zig/zig-cc` 和 `zig-c++` 的绝对路径�
 
 Release 正文直接使用 [`CHANGELOG.md`](CHANGELOG.md) 的全文；每次发布先更新该文件，第一条二级标题须与 tag 一致（例如 `## YDP03X-v2.7.8-b5`）。发布流程会拒绝缺失或版本不匹配的说明。
 
-当前发布渠道保持 `dev`，与已有设备一致。播放器版本维护在 [`external/ffmpeg-player/release.json`](external/ffmpeg-player/release.json)，MathJax 使用 [`package.json`](mathjax-server/package.json) 的 `version` 与 `penmods.updateBuild`。tag 发布先与最新 Release 的目录比较，只构建并上传有新版本或新构建号的组件，未变化的记录原样保留；首次发布全部构建。完整更新包用于已有 PenMods 底座的安装或修复，不负责原厂系统首次安装。详细规则见[自动发布说明](doc/UPDATE_SYSTEM.md#tag-自动发布)。
+当前发布渠道保持 `dev`。播放器版本维护在 [`external/ffmpeg-player/release.json`](external/ffmpeg-player/release.json)，MathJax 使用 [`package.json`](mathjax-server/package.json) 的 `version` 与 `penmods.updateBuild`。tag 发布先与最新 Release 的目录比较，只构建并上传有新版本或新构建号的组件，未变化的记录原样保留；首次发布全部构建。完整更新包用于已有 PenMods 底座的安装或修复，不负责原厂系统首次安装。详细规则见[自动发布说明](doc/UPDATE_SYSTEM.md#tag-自动发布)。
 
 ## 文档
 
