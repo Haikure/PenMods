@@ -2,7 +2,7 @@
 
 更新中心将主程序和可选扩展作为独立组件管理。下载首先校验大小和哈希，再交给独立原生启动器暂存。暂存产生待激活 generation；当前进程不切换版本，启动器在下次启动应用时激活。
 
-本分支面向 YDP03X。三代使用 `core`、`player`、`mathjax` 三个组件，保留原厂 OCR；下文 `ppocr` 格式仅供其他机型的公共实现参考。默认清单为 `https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json`，首次自动发布完成后可用。更新设置中的 `updater.manifest_url` 可覆盖它，留空使用默认源；旧 `updater.ydp03x_source` 会迁移到该键，已有新键优先。尚未内置默认源的旧版客户端，可手动填写这个地址。
+本分支面向 YDP03X。三代使用 `core`、`player`、`mathjax` 三个组件，保留原厂 OCR；下文 `ppocr` 格式仅供其他机型的公共实现参考。默认清单为 `https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json`。更新设置中的 `updater.manifest_url` 可覆盖它，留空使用默认源；旧 `updater.ydp03x_source` 会迁移到该键，已有新键优先。尚未内置默认源的旧版客户端，可手动填写这个地址。
 
 ## 组件与发布清单
 
@@ -130,19 +130,45 @@ python3 tools/package_update.py --component core --version 2.7.7 --build 3 --sou
 
 ## 手动安装迁移包
 
-已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整迁移包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独下载主库和资源库无法补齐它。迁移包不负责原厂系统首次安装。旧二代 V2.7.0 / V2.7.1 的故障记录见[修复教程](RECOVERY_2.7.3.md)，其中的二代发布包不能用于三代。
+已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整迁移包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”，或旧升级器仍安装在 `/userdata/PenMods/penmods-update` 时，也使用此方法；单独更新 core 无法修复启动入口。底座指已经能加载三代 PenMods 的设备，主库位于 `/userdisk/PenMods/libPenMods.so`。迁移包不负责原厂系统首次安装。旧二代 V2.7.0 / V2.7.1 的故障记录见[修复教程](RECOVERY_2.7.3.md)，其中的二代发布包不能用于三代。
 
-取得包含本次路径修正的 **YDP03X 完整 bootstrap 包**，将文件名替换进以下命令。下例使用本地验收包名，不代表该文件已经公开发布：
+电脑安装 ADB，开启词典笔的 ADB 并连接，确认 `adb devices` 能看到设备，`adb shell id` 显示 `uid=0`。从 [YDP03X-v2.7.8-b5](https://github.com/Haikure/PenMods/releases/tag/YDP03X-v2.7.8-b5) 下载 **PenMods-YDP03X-2.7.8-build5-bootstrap.zip**，可对照同一 Release 的 `SHA256SUMS` 校验，然后在下载目录执行：
 
 ```sh
-adb shell 'mkdir -p /userdisk/PenMods/install-userdisk-updater'
-adb push PenMods-YDP03X-userdisk-bootstrap.zip /userdisk/PenMods/install-userdisk-updater/
-adb shell 'cd /userdisk/PenMods/install-userdisk-updater && unzip -o PenMods-YDP03X-userdisk-bootstrap.zip && sh _do_update.sh'
+adb shell "mkdir -p /userdisk/PenMods/install-2.7.8-build5"
+adb push PenMods-YDP03X-2.7.8-build5-bootstrap.zip /userdisk/PenMods/install-2.7.8-build5/
+adb shell "cd /userdisk/PenMods/install-2.7.8-build5 && unzip -o PenMods-YDP03X-2.7.8-build5-bootstrap.zip && sh _do_update.sh && test -f INSTALL_SUCCESSFULLY"
 ```
 
-命令成功后更新只处于待生效状态，回到软件更新页面刷新并重启应用即可；缺少新版页面的旧客户端可通过正常关机开机生效。不要直接覆盖正在运行的动态库。路径和启动脚本不匹配时迁移会报错并停止，不应手动伪造成功标记。
+**最后一条命令成功后**，更新只处于待生效状态，回到软件更新页面刷新并重启应用；缺少新版页面的旧客户端正常关机再开机即可。不要直接覆盖正在运行的动态库。路径和启动脚本不匹配时迁移会报错并停止，不应手动伪造成功标记。
+
+重新进入主界面后检查更新状态：
+
+```sh
+adb shell "/userdisk/PenMods/penmods-update status"
+```
+
+确认 `launcher_ready` 为 `true`，`components.core` 中版本为 `2.7.8`、构建号为 `5`，`pending`、`trial` 为 `null`，且 `last_error` 为空。若版本仍是旧版或出现错误，先保留旧文件与日志，排查暂存或启动回退原因。
+
+原升级器安装在 `/userdata` 的设备，在上述验收通过后执行以下命令。它再次确认启动脚本已使用新路径且不再引用旧路径，只删除旧 helper；配置、插件和恢复备份不在清理范围内：
+
+```sh
+adb shell "test -x /userdisk/PenMods/penmods-update && grep -q '/userdisk/PenMods/penmods-update run --' /usr/bin/runDictPen && ! grep -q '/userdata/PenMods/penmods-update' /usr/bin/runDictPen && rm -f /userdata/PenMods/penmods-update"
+```
+
+后续在「更多设置 → 软件更新」使用普通 core 包即可。更新设置中清空自定义清单地址恢复本分支默认源；尚未内置默认源的旧版填写本文开头的完整 URL。
 
 卸载后重装时，迁移先以 `init --reinstall-snapshot` 将当前安装的库重新快照为基线，清空旧 pending/trial，但保持实时别名与停用标记；只有新包暂存和启动入口安装均成功后才通过 `enable` 重新启用事务。失败时保持旁路启动。
+
+## 原厂系统首次安装
+
+**当前 Release 没有原厂全新安装包。** `core.zip` 只提供成对运行库；`bootstrap.zip` 额外提供升级器与启动保护，但它的第一步需要快照已经存在的 PenMods 主库。原厂设备会因缺少基线主库而停止，包内也没有建立最初加载入口的安装器。
+
+首次安装必须先具备匹配 **YDP03X 经典系统**及具体固件的底座方案：检查设备与宿主兼容性，保存可恢复的原厂程序，安装成对运行库，配置主程序加载入口，并安装独立升级器与启动保护。完成后才接入本文的在线更新流程。播放器和 MathJax 仍可在更新中心另行安装。
+
+目前本仓库没有经过核验的公开三代底座包可供下载。历史 README 引用的 [PenUniverse/Installer](https://github.com/PenUniverse/Installer) 已归档，使用旧服务和 `/userdisk/Loader` 布局；本仓库的 `penmods-installer` 子模块仍按二代 `/userdata` 路径判断底座，`scripts/patch.sh` 也使用二代路径，均不能作为本分支的首次安装指引。不要用二代发布包给三代打底。
+
+后续提供首次安装包时，应使用单独的 `install.zip` 名称，在 Release 中列出支持的固件和安装步骤；`bootstrap.zip` 保持用于旧版迁移，避免首次安装与更新混用。系统恢复如果还原了原厂程序的加载入口，也需要底座修复，单独重新运行 bootstrap 不能保证恢复 PenMods 加载。
 
 ## 连续崩溃后的原厂安全模式
 

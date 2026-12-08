@@ -21,11 +21,11 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 
 ## 安装与更新
 
-从 [Releases](https://github.com/Haikure/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支默认读取最新 Release 附带的 `updates-YDP03X.json`，也可在更新设置中覆盖清单地址；清空地址恢复默认源。首次自动发布完成后该地址才可用。
+从 [Releases](https://github.com/Haikure/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支默认读取最新 Release 附带的 `updates-YDP03X.json`，也可在更新设置中覆盖清单地址；清空地址恢复默认源。
 
 - **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器和 MathJax。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
-- **从旧版迁移，或提示更新启动器未安装**：按[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行完整迁移包。
-- **原厂系统首次安装**：需要匹配设备与固件的底座安装方案；完整迁移包不提供首次安装功能。
+- **从旧版迁移、提示更新启动器未安装，或旧升级器仍在 `/userdata`**：按 Release 正文或[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行 `bootstrap.zip` 完整更新包一次，验证成功后清理旧升级器。
+- **原厂系统首次安装**：当前 Release 尚未提供全新安装包，不能使用 core 或 bootstrap 直接安装。首次安装需要匹配三代固件的底座；支持情况和缺少的步骤见[首次安装说明](doc/UPDATE_SYSTEM.md#原厂系统首次安装)。
 
 ### 三代设备路径
 
@@ -39,7 +39,7 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 | 插件 | `/userdisk/PenMods/plugins/` |
 | 配置文件 | `/userdisk/PenModsconfig.json`（`PenMods` 后没有斜杠） |
 
-升级器与主库统一放在 `/userdisk`，该分区在系统恢复时保留。系统恢复仍可能还原 `/usr/bin/runDictPen` 和原厂程序，保留文件不等于自动恢复加载入口；重新安装入口需使用匹配的三代底座及迁移包。
+升级器与主库统一放在 `/userdisk`，该分区在系统恢复时保留。系统恢复仍可能还原 `/usr/bin/runDictPen` 和原厂程序，保留文件不等于自动恢复加载入口：只有升级器入口丢失时可重跑迁移包；原厂程序的 PenMods 加载入口也丢失时，还需[底座修复](doc/UPDATE_SYSTEM.md#原厂系统首次安装)。
 
 ## 使用须知
 
