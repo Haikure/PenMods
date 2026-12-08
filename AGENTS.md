@@ -16,7 +16,8 @@ QEMU builds use a separate `build/ydp03x-qemu` directory and must not be deploye
   This keeps the helper on the partition retained during system recovery. Rootfs launch hooks may still need repair.
 - YDP03X does not initialize `VpuUnlock`, `OcrBackend` or `BluetoothStorage`, and does not manage `ppocr`.
   Keep vendor OCR and existing board-specific input configuration. Bluetooth battery reporting remains enabled.
-- No built-in YDP03X update manifest exists; configure `updater.manifest_url`. Do not use the YDP02X default feed.
+- YDP03X defaults to `https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json`.
+  A nonempty `updater.manifest_url` overrides it; clearing the setting restores the default. Do not use the YDP02X feed.
 - Historical YDP02X measurements, boot images, screen coordinates and legacy OTA instructions below are references
   for that model, not YDP03X deployment instructions. Use [README.md](README.md),
   [UPDATE_SYSTEM.md](doc/UPDATE_SYSTEM.md) and [YDP03X_MAIN_SYNC.md](doc/YDP03X_MAIN_SYNC.md) for this branch.
@@ -636,7 +637,16 @@ infinite crash loop, which the firmware escalates into a `misc` `boot-recovery` 
 
 ## Release & OTA Update
 
-YDP03X has no default OTA feed; use the model-specific bootstrap/component flow in `doc/UPDATE_SYSTEM.md`.
+YDP03X uses `.github/workflows/release.yaml`: push `YDP03X-vX.Y.Z` (or `YDP03X-vX.Y.Z-bBUILD`
+for a same-version revision) after updating `set_version` and incrementing `UPDATE_BUILD` in `xmake.lua`.
+Update `CHANGELOG.md` too: its first level-two heading must exactly match the tag. The entire file supplies
+the Release body via `gh --notes-file`, including when an interrupted draft resumes.
+The tag must belong to `origin/YDP03X`; the workflow builds YDP03X/aarch64/dev, then publishes paired core,
+bootstrap, native descriptor, SHA256SUMS and `updates-YDP03X.json` as Release assets. `tools/release.py`
+inherits the previous Latest catalog, preserves independent player/MathJax releases and core history, and
+publishes only after every asset is uploaded. Never overwrite an existing public release. Every Release marked
+Latest must carry the full YDP03X catalog, including independently published components, because the client
+uses the repository-wide `/releases/latest/download/updates-YDP03X.json` URL. See `doc/UPDATE_SYSTEM.md`.
 The following older release-repository examples refer to YDP02X only.
 
 YDP02X is distributed via OTA from the separate repo `Lyrecoul/penmods-ota`, whose manifest is fetched by

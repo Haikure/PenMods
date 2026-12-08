@@ -34,6 +34,8 @@
 
 #if PL_BUILD_YDP02X
 #define UH_MAIN_URL "https://cdn.jsdelivr.net/gh/lyrecoul/penmods-ota@main/updates.json"
+#elif PL_BUILD_YDP03X
+#define UH_MAIN_URL "https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json"
 #else
 #define UH_MAIN_URL ""
 #endif
@@ -149,8 +151,12 @@ void Updater::check() {
     mDownloading    = false;
     mBusy           = true;
     mPreferredProxy.clear();
+#if PL_BUILD_YDP03X
+    mCandidates = _sources(manifestUrl().isEmpty() ? QStringLiteral(UH_MAIN_URL) : manifestUrl());
+#else
     mCandidates = _sources(QStringLiteral(UH_MAIN_URL));
     if (!manifestUrl().isEmpty()) mCandidates.prepend(manifestUrl());
+#endif
     mCandidates.removeDuplicates();
     _setOtaStatus(CHECKING);
     _requestNext();

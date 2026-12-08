@@ -223,6 +223,10 @@ prevent a downloader replacing the validated input during extraction.
 
 ## Host checks
 
+`python3 -B tools/test_release.py` checks YDP03X tag release packaging, catalog inheritance,
+publication order and interrupted draft resumption without network access. Release automation and the
+fixed catalog URL are documented in [UPDATE_SYSTEM.md](../../doc/UPDATE_SYSTEM.md#tag-自动发布).
+
 Provide the nlohmann_json include directory, then build the test variant:
 
     c++ -std=c++17 -O1 -g -Wall -Wextra -Werror \

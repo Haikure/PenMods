@@ -21,7 +21,7 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 
 ## 安装与更新
 
-从 [Releases](https://github.com/Lyrecoul/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支没有内置默认在线更新源，需要在更新设置中填写三代清单地址。
+从 [Releases](https://github.com/Haikure/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支默认读取最新 Release 附带的 `updates-YDP03X.json`，也可在更新设置中覆盖清单地址；清空地址恢复默认源。首次自动发布完成后该地址才可用。
 
 - **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器和 MathJax。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
 - **从旧版迁移，或提示更新启动器未安装**：按[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行完整迁移包。
@@ -117,7 +117,7 @@ xmake build PenModsResources
 
 ### CI 与发布
 
-[构建工作流](.github/workflows/build.yaml) 按构建输入路径触发，可手动运行。仅改文档、`mathjax-server/` 或 `tools/update/` 以外的工具不会触发该构建；新增构建输入时需同步更新 `push` 与 `pull_request` 的路径过滤。播放器默认不构建，手动触发时可选择启用。
+[构建工作流](.github/workflows/build.yaml) 按构建输入路径触发，可手动运行，也供发布工作流复用。仅改文档、`mathjax-server/` 或无关工具不会触发该构建；更新打包和发布脚本属于构建输入。新增输入时需同步更新 `push` 与 `pull_request` 的路径过滤。播放器默认不构建，手动触发时可选择启用。
 
 向 `YDP03X` 分支推送或提交 PR 时，CI 自动选择 YDP03X；手动触发时必须将 `build_platform` 改为 `YDP03X`，该输入默认仍为 `YDP02X`。
 
@@ -125,7 +125,11 @@ CI 将对象文件、依赖记录、生成头和链接产物一起缓存，并�
 
 CI 的编译器参数使用 `build/ci-zig/zig-cc` 和 `zig-c++` 的绝对路径，xmake 根据文件名识别 Zig。不要在全局 `--cc` / `--cxx` 等参数中使用 `zig_cc@…` 一类标记：依赖包构建会将它原样传给 CMake，导致编译器路径无效。
 
-版本号统一维护在 [`xmake.lua`](xmake.lua) 的 `set_version(...)`。CI 上传构建产物，不会自动发布 Release 或更新 OTA 清单；发布前需核对主库、资源库和可选组件是否匹配，并验证更新、重启和失败回退流程。
+版本号和构建号统一维护在 [`xmake.lua`](xmake.lua) 的 `set_version(...)` 与 `UPDATE_BUILD`。递增构建号、提交到 `YDP03X` 分支后，推送匹配的 tag（例如 `YDP03X-v2.7.8`）会触发[发布工作流](.github/workflows/release.yaml)，自动构建主程序、成对资源库和升级器，发布 core ZIP、完整更新包（bootstrap）、描述文件、校验和及 `updates-YDP03X.json`。普通分支构建仍只上传 CI 产物。
+
+Release 正文直接使用 [`CHANGELOG.md`](CHANGELOG.md) 的全文；每次发布先更新该文件，第一条二级标题须与 tag 一致（例如 `## YDP03X-v2.7.8`）。发布流程会拒绝缺失或版本不匹配的说明。
+
+当前发布渠道保持 `dev`，与已有设备一致；播放器和 MathJax 独立发布，新主程序 Release 会保留它们已有的更新记录。完整更新包用于已有 PenMods 底座的安装或修复，不负责原厂系统首次安装。tag、清单继承和独立组件发布规则见[自动发布说明](doc/UPDATE_SYSTEM.md#tag-自动发布)。
 
 ## 文档
 

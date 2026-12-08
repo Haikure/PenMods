@@ -2,7 +2,7 @@
 
 更新中心将主程序和可选扩展作为独立组件管理。下载首先校验大小和哈希，再交给独立原生启动器暂存。暂存产生待激活 generation；当前进程不切换版本，启动器在下次启动应用时激活。
 
-本分支面向 YDP03X。三代使用 `core`、`player`、`mathjax` 三个组件，保留原厂 OCR；下文 `ppocr` 格式仅供其他机型的公共实现参考。三代无内置默认清单，须在更新设置中配置 YDP03X 清单地址；旧 `updater.ydp03x_source` 会迁移到 `updater.manifest_url`，已有新键优先。
+本分支面向 YDP03X。三代使用 `core`、`player`、`mathjax` 三个组件，保留原厂 OCR；下文 `ppocr` 格式仅供其他机型的公共实现参考。默认清单为 `https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json`，首次自动发布完成后可用。更新设置中的 `updater.manifest_url` 可覆盖它，留空使用默认源；旧 `updater.ydp03x_source` 会迁移到该键，已有新键优先。尚未内置默认源的旧版客户端，可手动填写这个地址。
 
 ## 组件与发布清单
 
@@ -24,7 +24,7 @@
       "download": "https://example/player.zip",
       "model": "YDP03X",
       "arch": "aarch64",
-      "channel": "stable",
+      "channel": "dev",
       "requires": {"core": {"min": "2.6.3", "max_exclusive": "3.0.0"}}
     }]
   }]
@@ -45,10 +45,51 @@
 
 旧客户端不会因为服务器增加字段而学会比较构建号。首次切换须发布一个语义化版本更高的版本，或手动安装支持构建号的包；之后同版本修订才能正常提示和自动下载（仍遵守自动下载设置）。发布 URL 和标签继续使用独立修订名称，绝不能覆盖已有缓存路径。
 
+## Tag 自动发布
+
+[发布工作流](../.github/workflows/release.yaml)响应 `YDP03X-v*` tag，复用现有 ARM64 构建工作流。tag 必须指向 `YDP03X` 分支上的提交，版本必须与 `xmake.lua` 一致。每次发布递增 `UPDATE_BUILD`；例如将版本改为 `2.7.8`、构建号改为 `4`，提交并推送分支后运行：
+
+```sh
+git tag YDP03X-v2.7.8
+git push origin YDP03X-v2.7.8
+```
+
+发布前同步更新根目录的 [`CHANGELOG.md`](../CHANGELOG.md)，第一条二级标题须为 `## YDP03X-v2.7.8`（与实际 tag 完全一致）。工作流在构建前检查它，发布和草稿续传时均使用文件全文作为 Release 正文，不自动生成提交列表。
+
+同版本修订可使用 `YDP03X-v2.7.8-b5`，其中 `5` 必须等于源码构建号。当前工作流固定 `YDP03X / aarch64 / dev`，以兼容已有 dev 设备；设备严格匹配渠道，不能只将发布配置改成 stable 就期望 dev 设备接收。GitHub Release 正式发布与 PenMods 的内部渠道是两个独立概念。
+
+每次发布包含以下资产（以 `2.7.8 / build 4` 为例）：
+
+| 文件 | 用途 |
+| --- | --- |
+| `PenMods-YDP03X-2.7.8-build4-core.zip` | 主库与资源库，供已安装启动器的设备更新 |
+| `PenMods-YDP03X-2.7.8-build4-core.json` | 可直接传给 `penmods-update stage` 的描述文件 |
+| `PenMods-YDP03X-2.7.8-build4-bootstrap.zip` | 完整更新包，额外包含升级器和启动入口安装脚本 |
+| `updates-YDP03X.json` | 完整更新目录，包含主程序与已发布独立组件的版本记录 |
+| `SHA256SUMS` | 以上文件的 SHA-256 |
+
+JSON 沿用现有 `status / versions / components` 格式，发布工具额外记录根级 `model / channel`。`versions` 指向 bootstrap；`components` 中相同 `version/build` 的 core 指向普通更新包。播放器、MathJax 的版本、依赖、哈希和地址从上一个 Latest Release 原样继承，历史 core 记录也保留。首次发布尚无独立组件记录时不生成虚假的下载地址。客户端根据构建号选择最新版，无需另加 `latest` 字段。
+
+设备通过固定的 `releases/latest/download/updates-YDP03X.json` 获取目录，目录内所有包均指向各自 tag 的 `releases/download/<tag>/<file>`，不会因下次发布而改变。自动检查默认开启、自动下载默认关闭；自动检查最多复用 24 小时清单，用户可手动检查刷新。
+
+发布脚本先取上一版目录，再生成并校验新资产，上传到草稿 Release，全部成功后才公开并设为 Latest。已有正式 Release 不覆盖；中断的草稿只在已上传资产与新产物逐字节一致时续传。构建号不递增、旧目录损坏或 Latest 缺少目录时停止发布，避免丢失记录。并发发布的目录合并串行执行。
+
+播放器与 MathJax 不随主程序 tag 构建。独立发布时使用下文打包工具，将生成的条目加入上一版完整目录对应的 `components[].versions`，保留其他组件与 `versions`，并将该完整目录作为同名资产上传后再设为 Latest。GitHub 的 Latest 是整个仓库共用的入口：**任何设为 Latest 的 Release 都必须携带完整的 YDP03X 目录**；其他机型或不含目录的临时发布不要设为 Latest。单独上传组件 ZIP 不会让设备发现它。
+
+仅在本地预览发布资产，不写入 GitHub：
+
+```sh
+python3 -B tools/release.py package --tag YDP03X-v2.7.8 --channel dev \
+  --repository Haikure/PenMods --artifacts build/ydp03x/linux/arm64-v8a/release \
+  --output build/release-preview
+```
+
+tag 仍须匹配当前源码版本；输出目录须为空。已有发布目录时添加 `--previous /path/to/updates-YDP03X.json`。
+
 ## 制作数据包
 
 ```sh
-python3 tools/package_update.py --component player --version 1.2.0 --build 12 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP03X --channel stable
+python3 tools/package_update.py --component player --version 1.2.0 --build 12 --source build/player-package --output build/player.zip --descriptor build/player.json --download https://example/player.zip --model YDP03X --channel dev
 ```
 
 [打包脚本](../tools/package_update.py)生成固定时间戳、稳定顺序和压缩方式的 ZIP。标准输出是可放入 `components[].versions[]` 的 JSON（version 为数组），`--descriptor` 保存可直接传给 native `stage` 的 JSON（version 为字符串）。正常数据包只复制规定的 payload，不打包安装脚本。core 元数据也输出 MD5，以兼容旧 `versions` 校验。`size` 与哈希对应完整 ZIP，`unpacked_size` 对应文件解压总大小。输入不能含软链接或特殊文件；库和程序必须是 little-endian aarch64 ELF。单文件最多 192 MiB，ZIP 最多 256 MiB，解压总量最多 512 MiB。
@@ -74,7 +115,7 @@ python3 tools/package_update.py --component core --version 2.7.7 --build 3 --sou
 
 同一清单中，旧 `versions` 对应该外包的大小、MD5 和 URL；`components` 中 `id:"core"` 的对应版本则指向正常内包。新中心匹配 Updater 目标的语义化版本与构建号，不执行兼容外包中的脚本。发布者必须保留旧设备当前版本和 `next` 路径；核心新库必须真实实现健康协议。
 
-迁移脚本支持 `PENMODS_BOOTSTRAP_PREFIX` 测试根目录，仅用于主机测试；正式设备不设置。正常包和兼容外包生成工具不进行网络发布。发布清单必须同时包含独立组件目录；未提供扩展元数据的自定义清单仍显示“暂无可用版本”。
+迁移脚本支持 `PENMODS_BOOTSTRAP_PREFIX` 测试根目录，仅用于主机测试；正式设备不设置。`package_update.py` 只生成资产，自动网络发布由 `release.py publish` 完成。未提供扩展元数据的自定义清单仍显示“暂无可用版本”。
 
 ## 手动安装迁移包
 
@@ -138,6 +179,8 @@ active 指针同时选择主库、资源库与可选组件，避免跨版本混�
 MathJax 的聊天与文本阅读入口统一调用 `ChatBot::startMathServer()`，由同一个运行器持有服务进程，绑定应用生命周期。服务只从活动 generation 的已安装组件启动；迁移时仅根据 `/proc` 的可执行文件与进程启动身份回收明确属于旧配置的旧公式服务或旧受管版本，不使用进程名匹配。
 
 ## 验证范围
+
+`python3 -B tools/test_release.py` 在临时目录验证 tag 与版本匹配、完整包与清单哈希、独立组件及历史记录继承、构建号递增、发布顺序和中断草稿续传，不访问 GitHub。构建与发布工作流会运行该检查。
 
 Native helper 的主机故障测试覆盖事务、ZIP 拒绝、崩溃、健康确认、损坏日志、首次启动救援及启动入口安装。[打包回归测试](../tools/test_package_update.py)使用临时目录覆盖四种布局、确定性、哈希、非法输入、构建号及旧客户端迁移成败路径。运行 `python3 -B tools/test_package_update.py`；设置 `PENMODS_UPDATE_TEST_HELPER` 为已构建的 host helper 路径后，还会运行真实 native 首次快照、暂存和卸载后重装集成。
 
