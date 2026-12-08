@@ -24,8 +24,8 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 从 [Releases](https://github.com/Haikure/PenMods/releases) 选择明确标注 **YDP03X** 的发布包，并阅读对应版本说明。本分支默认读取最新 Release 附带的 `updates-YDP03X.json`，也可在更新设置中覆盖清单地址；清空地址恢复默认源。
 
 - **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器和 MathJax。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
-- **从旧版迁移、提示更新启动器未安装，或旧升级器仍在 `/userdata`**：按 Release 正文或[迁移说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行 `bootstrap.zip` 完整更新包一次，验证成功后清理旧升级器。
-- **原厂系统首次安装**：当前 Release 尚未提供全新安装包，不能使用 core 或 bootstrap 直接安装。首次安装需要匹配三代固件的底座；支持情况和缺少的步骤见[首次安装说明](doc/UPDATE_SYSTEM.md#原厂系统首次安装)。
+- **从旧版升级，或提示更新启动器未安装**：按[旧版更新说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行 `bootstrap.zip` 完整更新包一次。
+- **原厂系统首次安装**：下载 Release 中的 `install.zip`，按[首次安装说明](tools/first_install/README.md)通过 root ADB 安装。本次手动补包只接受已验证的三代经典固件原厂程序，安装器会检查兼容性并保存原厂备份。
 
 ### 三代设备路径
 

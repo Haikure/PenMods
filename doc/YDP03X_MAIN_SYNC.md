@@ -26,8 +26,7 @@ PP-OCR 文件。三代原厂 OCR 的扫描结果接口仍供键盘输入、附�
 - 保留三代原生的 800×254 页面、宽键盘、`BaseQml` / `common` 资源布局与字体管理器。
   新页面的源文件仍由 `qrc_qml.h` 还原，提交的是重新生成的资源头。
 - 核心库和外部资源仍位于 `/userdisk/PenMods`；播放器 QML 模块位于其下的 `qml/FFmpegPlayer`。
-  原生更新助手现统一放在 `/userdisk/PenMods/penmods-update`；12 月 7 日版本使用的
-  `/userdata/PenMods/penmods-update` 需通过完整迁移包更新入口，验证成功后删除。
+  原生更新助手统一放在 `/userdisk/PenMods/penmods-update`。
 - 按三代固件保留播放器实体、下载回调、音量接口、输入结果接口、词典查询和书库接口的 ABI。
   循环发音的扫描中断调用点也按三代二进制校验，不能复用二代地址。
 - 输入守护使用主分支的异步配置和重启流程，但从三代现有配置读取输入节点和唤醒命令，仅更改
