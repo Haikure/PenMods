@@ -916,6 +916,10 @@ from the top edge and closes by dragging back up.
 
 ### Restart hygiene
 
+On YDP03X, the running `YoudaoDictPen` may need **two TERM signals** to exit. Record the old PID(s), send TERM,
+then repeat against those same still-running PID(s); do not kill a newly launched replacement. Confirm the PID
+changes and the managed update candidate activates before treating a restart as complete.
+
 Restart the app with `adb shell 'sync; killall YoudaoDictPen'`; a guardian relaunches it within a few seconds. Wait
 for `pidof YoudaoDictPen` to be stable (~10 s) before killing it again: `PluginManager` writes a `.loading` marker
 before loading each plugin `.so`, so killing the process mid-load leaves the marker behind and the next start treats

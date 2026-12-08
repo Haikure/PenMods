@@ -279,6 +279,13 @@ void KeyBoard::setScanBehavior(const QString& value) {
 }
 
 bool KeyBoard::startVoiceInput(QObject* speechManager) {
+    auto* setAsrResult = PEN_SYM("_ZN14YSpeechManager12setAsrResultERK7QString");
+    if (speechManager == nullptr || setAsrResult == nullptr) return false;
+
+    // 每一段听写都清空旧结果，包括自定义服务；连续说相同文字也必须触发结果通知。
+    const QString emptyResult;
+    reinterpret_cast<void (*)(void*, const QString&)>(setAsrResult)(speechManager, emptyResult);
+
     // 需求 10：DeepSeek 语音识别接管（默认关闭，只接管这个键盘语音键）。
     // 关闭时 beginVoiceCapture() 立刻返回 false，这里不会碰麦克风，下面的原厂流程与以前
     // 一模一样；开启且条件满足时由 AsrService 自己录音并返回 true，这时不调用厂商的
@@ -286,11 +293,7 @@ bool KeyBoard::startVoiceInput(QObject* speechManager) {
     if (mod::AsrService::getInstance().beginVoiceCapture(speechManager)) return true;
 
     auto* startAsrRecord = PEN_SYM("_ZN14YSpeechManager14startAsrRecordEv");
-    auto* setAsrResult   = PEN_SYM("_ZN14YSpeechManager12setAsrResultERK7QString");
-    if (speechManager == nullptr || startAsrRecord == nullptr || setAsrResult == nullptr) return false;
-
-    const QString emptyResult;
-    reinterpret_cast<void (*)(void*, const QString&)>(setAsrResult)(speechManager, emptyResult);
+    if (startAsrRecord == nullptr) return false;
 
     m_startingVoiceInput = true;
     reinterpret_cast<void (*)(void*)>(startAsrRecord)(speechManager);
@@ -326,6 +329,24 @@ static bool shouldBlockScan() {
 #endif
     return inputPageShowing || mod::KeyBoard::getInstance().autoSendScan();
 }
+
+#if PL_BUILD_YDP03X
+// The third-generation scan loader opens on the OID signals before ocrStart.
+// Suppress the whole pair even if the capture/input page closes before
+// oidStop(false), which would otherwise reopen the native scan page.
+static bool oidScanUiBlocked = false;
+
+PEN_HOOK(void, _ZN11YSystemBase10isOidStartEb, uint64 self, bool isOid) {
+    oidScanUiBlocked = shouldBlockScan();
+    if (!oidScanUiBlocked) origin(self, isOid);
+}
+
+PEN_HOOK(void, _ZN11YSystemBase7oidStopEb, uint64 self, bool success) {
+    const bool blocked = oidScanUiBlocked || shouldBlockScan();
+    oidScanUiBlocked   = false;
+    if (!blocked) origin(self, success);
+}
+#endif
 
 // ── 扫描诊断：手势开始 ───────────────────────────────────────────────────────
 PEN_HOOK(void, _ZN11YSystemBase11onScanStartEv, uint64 self) {
