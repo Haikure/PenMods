@@ -23,7 +23,6 @@
 #include <QDir>
 #include <QFile>
 #include <QQmlContext>
-#include <QSaveFile>
 #include <QTimer>
 
 namespace mod {
@@ -76,11 +75,6 @@ void AntiEmbs::onUiCompleted() {
     // 这里在 uiCompleted（Qt 槽）里执行，一次空指针调用就是一次 SIGSEGV -> 守护器重启 ->
     // 连续快速失败会把设备推进 recovery，代价远大于"静音功能不生效"。
     if (mBootMute) {
-        constexpr auto markerPath = "/tmp/penmods-boot-mute-applied";
-        if (QFile::exists(QString::fromLatin1(markerPath))) {
-            spdlog::info("AntiEmbs: 本次开机已应用默认静音，跳过应用重启后的重复静音");
-            return;
-        }
         auto* setting = YPointer<YSettingManager>::getInstance();
 #if PL_BUILD_YDP03X
         auto* setVolumeSym = PEN_SYM("_ZN15YSettingManager12setSpkVolumeEii");
@@ -103,12 +97,7 @@ void AntiEmbs::onUiCompleted() {
             auto* device = reinterpret_cast<void* (*)()>(instanceSym)();
             if (device != nullptr) reinterpret_cast<void (*)(void*, int)>(deviceSym)(device, 0);
         }
-        QSaveFile marker(QString::fromLatin1(markerPath));
-        if (marker.open(QIODevice::WriteOnly) && marker.write("applied\n") == 8 && marker.commit()) {
-            spdlog::info("AntiEmbs: 本次开机默认静音已应用（音量=0）");
-        } else {
-            spdlog::warn("AntiEmbs: 已应用默认静音，但无法保存本次开机标记");
-        }
+        spdlog::info("AntiEmbs: 开机默认静音已应用（音量=0）");
     }
 }
 
