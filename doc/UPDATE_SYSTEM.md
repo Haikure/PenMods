@@ -132,12 +132,12 @@ python3 tools/package_update.py --component core --version 2.7.7 --build 3 --sou
 
 已有 PenMods 底座、但曾只替换动态库的设备，需要额外运行完整更新包一次来安装独立更新启动器。新版页面提示“更新启动器尚未安装”时也使用此方法；单独更新 core 无法补齐启动入口。底座指已经能加载三代 PenMods 的设备，主库位于 `/userdisk/PenMods/libPenMods.so`。bootstrap 不负责原厂系统首次安装，首次安装请使用下节的 install 包。旧二代 V2.7.0 / V2.7.1 的故障记录见[修复教程](RECOVERY_2.7.3.md)，其中的二代发布包不能用于三代。
 
-电脑安装 ADB，开启词典笔的 ADB 并连接，确认 `adb devices` 能看到设备，`adb shell id` 显示 `uid=0`。从 [YDP03X-v2.7.8-b5](https://github.com/Haikure/PenMods/releases/tag/YDP03X-v2.7.8-b5) 下载 **PenMods-YDP03X-2.7.8-build5-bootstrap.zip**，可对照同一 Release 的 `SHA256SUMS` 校验，然后在下载目录执行：
+电脑安装 ADB，开启词典笔的 ADB 并连接，确认 `adb devices` 能看到设备，`adb shell id` 显示 `uid=0`。从 [YDP03X-v2.7.8-b9](https://github.com/Haikure/PenMods/releases/tag/YDP03X-v2.7.8-b9) 下载 **PenMods-YDP03X-2.7.8-build9-bootstrap.zip**，可对照同一 Release 的 `SHA256SUMS` 校验。以下命令在下载目录执行。
 
 ```sh
-adb shell "mkdir -p /userdisk/PenMods/install-2.7.8-build5"
-adb push PenMods-YDP03X-2.7.8-build5-bootstrap.zip /userdisk/PenMods/install-2.7.8-build5/
-adb shell "cd /userdisk/PenMods/install-2.7.8-build5 && unzip -o PenMods-YDP03X-2.7.8-build5-bootstrap.zip && sh _do_update.sh && test -f INSTALL_SUCCESSFULLY"
+adb shell "mkdir -p /userdisk/PenMods/install-2.7.8-build9"
+adb push PenMods-YDP03X-2.7.8-build9-bootstrap.zip /userdisk/PenMods/install-2.7.8-build9/
+adb shell "cd /userdisk/PenMods/install-2.7.8-build9 && unzip -o PenMods-YDP03X-2.7.8-build9-bootstrap.zip && sh _do_update.sh && test -f INSTALL_SUCCESSFULLY"
 ```
 
 **最后一条命令成功后**，更新只处于待生效状态，回到软件更新页面刷新并重启应用；缺少新版页面的旧客户端正常关机再开机即可。不要直接覆盖正在运行的动态库。路径和启动脚本不匹配时迁移会报错并停止，不应手动伪造成功标记。
@@ -148,7 +148,7 @@ adb shell "cd /userdisk/PenMods/install-2.7.8-build5 && unzip -o PenMods-YDP03X-
 adb shell "/userdisk/PenMods/penmods-update status"
 ```
 
-确认 `launcher_ready` 为 `true`，`components.core` 中版本为 `2.7.8`、构建号为 `5`，`pending`、`trial` 为 `null`，且 `last_error` 为空。若版本仍是旧版或出现错误，先保留旧文件与日志，排查暂存或启动回退原因。
+确认 `launcher_ready` 为 `true`，`components.core` 中版本为 `2.7.8`、构建号为 `9`，`pending`、`trial` 为 `null`，且 `last_error` 为空。若版本仍是旧版或出现错误，先保留旧文件与日志，排查暂存或启动回退原因。
 
 后续在「更多设置 → 软件更新」使用普通 core 包即可。更新设置中清空自定义清单地址恢复本分支默认源；尚未内置默认源的旧版填写本文开头的完整 URL。
 
@@ -156,7 +156,7 @@ adb shell "/userdisk/PenMods/penmods-update status"
 
 ## 原厂系统首次安装
 
-本次 Release 手动补充 **PenMods-YDP03X-2.7.8-build5-install.zip**，使用已发布的主库、资源库和升级器，额外提供原厂程序备份、加载入口安装和恢复脚本。具体命令、原厂程序哈希及恢复步骤见[包内安装说明](../tools/first_install/README.md)。它不由当前 tag 工作流自动生成。
+首次安装请从 [YDP03X-v2.7.8-b5](https://github.com/Haikure/PenMods/releases/tag/YDP03X-v2.7.8-b5) 下载 **PenMods-YDP03X-2.7.8-build5-install.zip**。此包提供原厂程序备份、加载入口安装和恢复脚本。具体命令、原厂程序哈希及恢复步骤见[包内安装说明](../tools/first_install/README.md)。首次启动验证通过后，在「更多设置 → 软件更新」升级到最新构建。后续 tag 发布不会自动生成首次安装包。
 
 支持已验证原厂程序的 **YDP03X 经典系统**，参考固件为 YDP031 CHN STD 2.7.3；原厂程序哈希不符、已有运行库或更新仓库时拒绝安装。电脑需要 ADB，设备需已开启 root ADB。播放器、MathJax 与自定义 Rime 方案另行安装。
 

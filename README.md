@@ -25,7 +25,7 @@ AI 助手的 PDF 附件需要模型支持。可在模型设置中为支持 PDF �
 
 - **已使用新版更新中心**：在「更多设置 → 软件更新」中管理主程序、视频播放器和 MathJax。更新暂存后，在下次启动应用时生效；启动验证失败会自动回退。
 - **从旧版升级，或提示更新启动器未安装**：按[旧版更新说明](doc/UPDATE_SYSTEM.md#手动安装迁移包)执行 `bootstrap.zip` 完整更新包一次。
-- **原厂系统首次安装**：下载 Release 中的 `install.zip`，按[首次安装说明](tools/first_install/README.md)通过 root ADB 安装。本次手动补包只接受已验证的三代经典固件原厂程序，安装器会检查兼容性并保存原厂备份。
+- **在原厂系统首次安装时**，请下载 [build 5 的首次安装包](https://github.com/Haikure/PenMods/releases/download/YDP03X-v2.7.8-b5/PenMods-YDP03X-2.7.8-build5-install.zip)，按[首次安装说明](tools/first_install/README.md)通过 root ADB 安装。安装器会检查三代经典固件的兼容性并保存原厂备份。首次启动验证通过后，在更新中心升级到最新构建。
 
 ### 三代设备路径
 

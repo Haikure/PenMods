@@ -1,5 +1,24 @@
 # PenMods YDP03X 更新日志
 
+## YDP03X-v2.7.8-b9
+
+适用于 **YDP03X（三代经典系统）/ aarch64 / dev**。主程序显示版本仍为 `2.7.8`，构建号升至 `9`。
+
+### 修复开机默认静音
+
+启用「开机默认静音」后，每次词典笔应用启动完成都会将音量设为 0。此前，在同一次开机期间调高音量后重启应用，静音设置会失效。未启用该选项的设备不受影响。
+
+### 如何更新
+
+- **更新中心可用时**，进入「更多设置 → 软件更新」，手动检查更新，下载主程序并在暂存成功后重启应用。更新后确认构建号为 `9`。
+- **使用旧版 PenMods 或提示缺少更新启动器时**，下载本页的[完整更新包](https://github.com/Haikure/PenMods/releases/download/YDP03X-v2.7.8-b9/PenMods-YDP03X-2.7.8-build9-bootstrap.zip)，按[迁移步骤](https://github.com/Haikure/PenMods/blob/YDP03X-v2.7.8-b9/doc/UPDATE_SYSTEM.md#手动安装迁移包)安装。
+- **在原厂系统首次安装时**，请按[首次安装说明](https://github.com/Haikure/PenMods/blob/YDP03X-v2.7.8-b9/tools/first_install/README.md)安装 [build 5 的首次安装包](https://github.com/Haikure/PenMods/releases/download/YDP03X-v2.7.8-b5/PenMods-YDP03X-2.7.8-build5-install.zip)，首次启动验证通过后再从更新中心升级到 build 9。
+
+播放器和 MathJax 沿用 [build 5](https://github.com/Haikure/PenMods/releases/tag/YDP03X-v2.7.8-b5) 的独立组件，已安装的用户无需重新下载。
+
+<details>
+<summary>查看 build 5 的更新记录与首次安装步骤</summary>
+
 ## YDP03X-v2.7.8-b5
 
 适用于 **YDP03X（三代经典系统）/ aarch64 / dev**，主程序版本 `2.7.8`，构建号 `5`。
@@ -30,7 +49,7 @@ adb shell "/userdisk/PenMods/penmods-update status"
 ### 已安装设备更新
 
 - **更新中心正常**：在「更多设置 → 软件更新」下载主程序，暂存成功后重启应用。
-- **旧版 PenMods，或提示「更新启动器尚未安装」**：执行本 Release 的 `bootstrap.zip` 完整更新包一次，步骤见[旧版更新说明](https://github.com/Haikure/PenMods/blob/YDP03X/doc/UPDATE_SYSTEM.md#手动安装迁移包)。
+- 如果旧版 PenMods 提示「更新启动器尚未安装」，按[旧版更新说明](https://github.com/Haikure/PenMods/blob/df2c96665803e5d9c0b3c406335b8374536fd86d/doc/UPDATE_SYSTEM.md#手动安装迁移包)执行一次 build 5 的 `bootstrap.zip` 完整更新包。
 - **播放器与 MathJax**：在更新中心独立安装，不包含在 core、bootstrap 或首次安装包中。自定义 Rime 输入方案另行导入。
 
 更新设置中清空自定义地址可恢复默认源；旧版需要手动填写时使用：
@@ -59,3 +78,5 @@ https://github.com/Haikure/PenMods/releases/latest/download/updates-YDP03X.json
 | `*.json` | 程序读取的包描述与更新目录，无需手动放到设备目录 |
 
 首次安装包使用本 Release 已发布的运行库，额外提供 patchelf 0.18.0 官方 ARM64 静态工具及其源码、许可证。安装器在隔离目录验证安装、版本暂存、启动确认、失败回退和原厂入口恢复；未对原厂真机执行首次安装与冷启动验收。
+
+</details>
